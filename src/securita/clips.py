@@ -1,5 +1,6 @@
 """Pre-alert frame buffer and MP4 alert clip writer."""
 
+import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,7 +13,24 @@ import numpy as np
 from securita.types import Alert, Frame
 
 FALLBACK_FPS = 15.0
-CODEC = "mp4v"
+# Browsers play H.264 ('avc1') but generally not MPEG-4 Part 2 ('mp4v'), so try avc1 first.
+CODECS = ("avc1", "mp4v")
+_log = logging.getLogger(__name__)
+_warned_fallback = False
+
+
+def _open_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.VideoWriter:
+    """Open a VideoWriter, preferring H.264 and falling back to mp4v (warned once)."""
+    global _warned_fallback
+    for codec in CODECS:
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*codec), fps, size)
+        if writer.isOpened():
+            return writer
+        writer.release()
+        if codec != CODECS[-1] and not _warned_fallback:
+            _warned_fallback = True
+            _log.warning("H.264 (avc1) video writer unavailable; falling back to mp4v clips")
+    raise RuntimeError(f"could not open video writer for {path}")
 
 
 class FrameRingBuffer:
@@ -45,13 +63,7 @@ class _OpenClip:
         if self.writer is None:
             h, w = annotated.shape[:2]
             self.size = (w, h)
-            writer = cv2.VideoWriter(
-                str(self.path), cv2.VideoWriter.fourcc(*CODEC), self.fps, self.size
-            )
-            if not writer.isOpened():
-                writer.release()
-                raise RuntimeError(f"could not open video writer for {self.path}")
-            self.writer = writer
+            self.writer = _open_writer(self.path, self.fps, self.size)
         h, w = annotated.shape[:2]
         if self.size is not None and (w, h) != self.size:
             annotated = cv2.resize(annotated, self.size)

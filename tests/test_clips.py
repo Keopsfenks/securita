@@ -128,3 +128,37 @@ def test_unopenable_writer_raises(tmp_path: Path) -> None:
     (tmp_path / "d").write_bytes(b"not a dir")  # clips_dir is a file -> mkdir fails
     with pytest.raises((RuntimeError, OSError)):
         rec.start(_alert(0.0))
+
+
+def test_codec_falls_back_to_mp4v(tmp_path, monkeypatch, caplog) -> None:
+    import numpy as np
+
+    import securita.clips as clips
+
+    opened: list[str] = []
+
+    class FakeWriter:
+        def __init__(self, path, fourcc, fps, size) -> None:
+            self.tag = fourcc
+            opened.append(fourcc)
+
+        def isOpened(self) -> bool:  # noqa: N802
+            return self.tag != "avc1"
+
+        def release(self) -> None:
+            pass
+
+        def write(self, img) -> None:
+            pass
+
+        @staticmethod
+        def fourcc(*chars: str) -> str:
+            return "".join(chars)
+
+    monkeypatch.setattr(clips.cv2, "VideoWriter", FakeWriter)
+    monkeypatch.setattr(clips, "_warned_fallback", False)
+    clip = clips._OpenClip(path=tmp_path / "a.mp4", end_t=1.0, fps=10.0)
+    with caplog.at_level("WARNING"):
+        clip.write(np.zeros((8, 8, 3), np.uint8))
+    assert opened == ["avc1", "mp4v"]
+    assert any("mp4v" in r.message for r in caplog.records)

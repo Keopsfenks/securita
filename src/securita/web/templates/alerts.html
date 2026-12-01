@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Alerts - Securita{% endblock %}
+{% block content %}
+<h1>Alerts</h1>
+{% if not alerts %}
+<p class="muted">No alerts yet.</p>
+{% else %}
+<table>
+  <thead><tr><th>Time</th><th>Camera</th><th>Track</th><th>Level</th><th>Score</th><th>Reasons</th><th>Feedback</th></tr></thead>
+  <tbody>
+  {% for a in alerts %}
+  <tr>
+    <td><a href="/alerts/{{ a.id }}">{{ a.t_wall | local_time }}</a></td>
+    <td>{{ a.camera_id }}</td>
+    <td>{{ a.track_id }}</td>
+    <td class="level-{{ a.level.value }}">{{ a.level.value }}</td>
+    <td>{{ "%.2f" | format(a.score) }}</td>
+    <td>{{ a.reasons | join(", ") }}</td>
+    <td>{{ a.feedback | feedback_label }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<p class="pager">
+  {% if has_prev %}<a href="/?page={{ page - 1 }}">&larr; prev</a>{% endif %}
+  {% if has_next %}<a href="/?page={{ page + 1 }}">next &rarr;</a>{% endif %}
+</p>
+{% endblock %}

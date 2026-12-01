@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Alert {{ alert.id }} - Securita{% endblock %}
+{% block content %}
+<p><a href="/">&larr; All alerts</a></p>
+<h1>Alert #{{ alert.id }}</h1>
+<p>
+  {{ alert.t_wall | local_time }} &middot; camera {{ alert.camera_id }} &middot; track {{ alert.track_id }}
+  &middot; <span class="level-{{ alert.level.value }}">{{ alert.level.value }}</span>
+  &middot; score {{ "%.2f" | format(alert.score) }}
+</p>
+<p>Reasons: {{ alert.reasons | join(", ") }}</p>
+<video controls preload="metadata" src="/clips/{{ alert.id }}">
+  This clip cannot be played in your browser.
+  <a href="/clips/{{ alert.id }}" download>Download the clip</a>.
+</video>
+<p class="muted"><a href="/clips/{{ alert.id }}" download>Download clip</a></p>
+<h2>Review</h2>
+{% include "_feedback.html" %}
+{% endblock %}

@@ -1,0 +1,7 @@
+<div id="feedback" hx-target="this" hx-swap="outerHTML">
+  <p>Current review: <strong>{{ alert.feedback | feedback_label }}</strong></p>
+  <form hx-post="/alerts/{{ alert.id }}/feedback" method="post" action="/alerts/{{ alert.id }}/feedback">
+    <button type="submit" name="value" value="true_positive">True positive</button>
+    <button type="submit" name="value" value="false_positive">False positive</button>
+  </form>
+</div>

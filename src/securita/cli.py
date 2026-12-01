@@ -5,7 +5,9 @@ from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
+import uvicorn
 import yaml
+from fastapi import FastAPI
 from pydantic import ValidationError
 
 from securita.config import AppConfig, load_config
@@ -16,6 +18,7 @@ from securita.pose import PoseEstimator, RtmlibPoseEstimator
 from securita.sources import open_source
 from securita.store import AlertStore
 from securita.types import Alert
+from securita.web.app import create_app
 from securita.zone_editor import apply_zones, run_zone_editor, write_reference_frame
 
 app = typer.Typer(
@@ -143,6 +146,18 @@ def zones(
     except (OSError, ValidationError) as exc:
         _fail(f"error: cannot save zones to {config}: {exc}")
     typer.echo(f"saved {len(result)} zone(s) for camera {camera!r} to {config}")
+
+
+def _serve(app: FastAPI, host: str, port: int) -> None:
+    uvicorn.run(app, host=host, port=port)
+
+
+@app.command()
+def web(config: ConfigOpt) -> None:
+    """Serve the local alert review panel on web.host:web.port."""
+    cfg = _load(config)
+    typer.echo(f"Review panel: http://{cfg.web.host}:{cfg.web.port}")
+    _serve(create_app(cfg), cfg.web.host, cfg.web.port)
 
 
 def _bench_estimator(mode: str, device: str) -> PoseEstimator:
