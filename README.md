@@ -13,7 +13,7 @@ Securita does not decide anything. It watches a camera, turns people into skelet
 - Scores a short sequence of behaviors and raises an alert worded "suspicious behavior - review".
 - Saves a clip (5 s before and after, skeleton overlay, faces blurred by default), stores the alert in SQLite, and optionally sends a Telegram message.
 - Serves a local review panel where a reviewer plays the clip and marks it as a true or false positive.
-- Deletes alerts and clips after a retention period (7 days by default).
+- Deletes alerts and clips after a retention period (7 days by default), at start and then hourly while `securita run` is running.
 - Measures itself: `securita eval` (event-level precision/recall on labeled clips) and `securita bench` (FPS).
 
 **Does not**
@@ -46,14 +46,15 @@ flowchart LR
 ```
 
 - **Pose:** RTMPose through [rtmlib](https://github.com/Tau-J/rtmlib) and ONNX Runtime (Apache-2.0). Model weights download on first use. Modes: `lightweight`, `balanced`, `performance`; devices: `cpu`, `cuda`.
-- **Tracking:** an in-house greedy IoU tracker. `supervision` 0.32 no longer ships ByteTrack, so the tracker sits behind a `PersonTracker` interface and can be swapped.
+- **Tracking:** an in-house greedy IoU tracker behind a `PersonTracker` interface (swappable, e.g. for ByteTrack). A track that goes unmatched for more than `rules.tracker_max_gap_s` (1.5 s of source time) is dropped; a new, unconfirmed track is dropped on its first miss. Only people with at least 5 visible keypoints are tracked; face blurring covers everyone the pose model finds.
 - **Events and rules:** all timing uses source timestamps in seconds, not frame counts. A keypoint counts as visible at score >= `kp_min_score` (0.3).
   - Concealment: a wrist enters a shelf zone, then reaches the torso (shoulder-hip area) within 3.0 s and stays 0.5 s, or the wrist disappears there.
   - Checkout visit: the person stays 3.0 s in a checkout zone.
   - Exit: the person enters an exit zone.
   - Loitering: more than 60 s in the same shelf zone.
 - **Scoring:** each component flag counts once: concealment +0.5, exit without checkout after concealment +0.5, loitering +0.2. Score >= 0.5 raises a `medium` alert and >= 0.9 upgrades it to `high`. There is a 10 s cooldown per track between new alerts. Exit-without-checkout only makes sense when shelf, checkout and exit are visible in the same camera.
-- **Clips:** written as H.264 (`avc1`) when your OpenCV build supports it, else `mp4v`, which browsers often cannot play (the panel then offers a download link).
+- **Incidents:** an episode runs from a concealment until the person exits or visits the checkout; a later concealment starts a new episode (never within the cooldown of the last alert). The `high` alert raised when the person exits is an *upgrade* of that episode's alert, however long they browsed in between: it updates the same row (one incident, one panel entry, counted once by `securita eval`) and Telegram sends a second message for it.
+- **Clips:** the first codec your OpenCV build can open wins: H.264 (`avc1`, `.mp4`), then VP8 (`VP80`, `.webm`), then `mp4v` (`.mp4`, which browsers often cannot play; the panel then offers a download link). H.264 is skipped for odd frame sizes. If an incident is upgraded while its clip is still recording, the clip is extended to 5 s after the exit; if the clip has already closed, a second *upgrade clip* is saved and shown on the alert page.
 - **Telegram:** optional and asynchronous (bounded queue), so a slow network never stalls the pipeline. It sends the face-blurred alert frame.
 
 ## Quickstart
@@ -108,12 +109,14 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 | `rules.track_ttl_s` | 5.0 | How long a lost track is kept |
 | `rules.score_concealment` / `score_exit_without_checkout` / `score_loitering` | 0.5 / 0.5 / 0.2 | Component scores |
 | `rules.alert_threshold` / `high_threshold` | 0.5 / 0.9 | `medium` / `high` levels |
-| `rules.cooldown_s` | 10.0 | Minimum seconds between new alerts per track |
+| `rules.cooldown_s` | 10.0 | Minimum seconds between new alerts (and new episodes) per track |
+| `rules.tracker_max_gap_s` | 1.5 | Seconds a track may go unmatched before it is dropped |
 | `pose.mode` / `pose.device` | `balanced` / `cpu` | Model size; `cpu` or `cuda` |
 | `storage.db_path` / `clips_dir` | `data/securita.db` / `clips` | Where alerts and clips go |
-| `storage.retention_days` | 7 | Automatic deletion age |
+| `storage.retention_days` | 7 | Automatic deletion age (alerts, their clips, and orphaned clip files) |
+| `storage.purge_interval_s` | 3600 | How often `securita run` re-applies retention |
 | `storage.clip_pre_s` / `clip_post_s` | 5.0 / 5.0 | Clip padding |
-| `storage.blur_faces` | `true` | Blur faces (from facial keypoints) in clips and snapshots |
+| `storage.blur_faces` | `true` | Blur faces (from facial keypoints, else the top quarter of the person's box) in clips and snapshots |
 | `web.host` / `web.port` | `127.0.0.1` / 8000 | Panel bind address |
 | `telegram.enabled` | `false` | Enable notifications |
 | `telegram.bot_token` / `chat_id` | none | Or set `SECURITA_TELEGRAM_BOT_TOKEN` / `SECURITA_TELEGRAM_CHAT_ID` |
@@ -148,10 +151,11 @@ uv run securita bench --video path/to/clip.mp4 --modes lightweight,balanced --de
 
 - **False alarms are expected.** A customer who pockets an item and pays at the checkout produces the same concealment pattern. Other causes: adjusting clothes, using a phone, putting an item in a bag or basket, returning an item, occlusion by shelves or other people, poor camera angles, night/IR footage, tracker identity switches. Exit-without-checkout depends on shelf, checkout and exit being visible in one camera.
 - **Human review only.** An alert means "look at this clip". Never treat it as evidence, and never confront, detain or accuse anyone because of an alert. Do not wire it to any automatic action.
-- **No face recognition, no identity matching.** Faces are blurred in saved clips and Telegram frames by default; blurring relies on facial keypoints being detected and can miss a face.
+- **No face recognition, no identity matching.** Faces are blurred in saved clips and Telegram frames by default; blurring relies on the pose model finding the person (any keypoint at score >= 0.1) and can miss a face it does not detect.
 - **Rules, not a learned model.** Thresholds are untuned defaults until you evaluate on your own labeled footage.
-- **Legal duties are yours.** In Turkey, KVKK requires a privacy notice (aydinlatma) for people being recorded; in the EU, GDPR applies similarly (lawful basis, transparency, data minimization, and a data protection impact assessment where required). Get the store owner's written consent, post visible signage, keep footage local, set the shortest retention that works (default 7 days, enforced by `securita run` and `securita purge`), and never commit footage, clips or databases (`data/`, `clips/` and `*.db` are git-ignored). This is not legal advice.
+- **Legal duties are yours.** In Turkey, KVKK requires a privacy notice (aydinlatma) for people being recorded; in the EU, GDPR applies similarly (lawful basis, transparency, data minimization, and a data protection impact assessment where required). Get the store owner's written consent, post visible signage, keep footage local, set the shortest retention that works (default 7 days, enforced by `securita run` at start and every `storage.purge_interval_s`, and by `securita purge`), and never commit footage, clips or databases (`data/`, `clips/` and `*.db` are git-ignored). This is not legal advice.
 - **The web panel has no authentication and no CSRF protection.** It is safe only on the default `127.0.0.1`. Do not bind it to other interfaces or expose it on a network without your own authenticated reverse proxy in front. The Docker setup publishes it on `127.0.0.1` only.
+- **The panel loads HTMX from a CDN** (unpkg.com), so in-place review buttons need internet access. Without it the panel degrades: lists and clips work, and feedback is still saved by a plain form post, but the browser then shows only the small result fragment (go back to continue). Vendoring HTMX locally is left to the operator.
 - **Telegram sends images off the machine** (face-blurred frame). Leave it disabled unless the store owner agreed.
 
 ## Roadmap

@@ -6,11 +6,12 @@ Tam dokümantasyon (İngilizce): [README.md](README.md)
 
 ## Özet
 
-- Dosya, webcam veya RTSP kaynağındaki kişileri algılar, iskeletlerini çıkarır ve takip eder.
+- Dosya, webcam veya RTSP kaynağındaki kişileri algılar, iskeletlerini çıkarır ve takip eder. Takip saniye cinsindendir: 1,5 sn'den (`rules.tracker_max_gap_s`) uzun eşleşmeyen iz düşürülür.
 - Raf, kasa ve çıkış bölgelerine göre basit kurallarla puanlar (gövdeye gizleme, kasaya uğramadan çıkış, oyalanma).
-- Uyarı anında yüzleri bulanıklaştırılmış kısa bir kesit kaydeder, SQLite'a yazar, isteğe bağlı olarak Telegram'a gönderir.
+- Uyarı anında yüzleri bulanıklaştırılmış kısa bir kesit kaydeder (önce H.264 `.mp4`, olmazsa VP8 `.webm`, en son `mp4v` `.mp4`), SQLite'a yazar, isteğe bağlı olarak Telegram'a gönderir. Yüz noktası bulunamayan kişide kutunun üst çeyreği bulanıklaştırılır.
+- Gizleme ile başlayan bir olay (episode), kişi ne kadar gezinirse gezinsin çıkışta tek bir kayıt olarak `high` seviyesine yükseltilir; Telegram ikinci bir mesaj gönderir. Kesit hâlâ kaydediliyorsa uzatılır, kapanmışsa ikinci bir "yükseltme kesiti" kaydedilip uyarı sayfasında gösterilir.
 - Yerel web paneliyle uyarılar "gerçek / yanlış alarm" olarak etiketlenir.
-- Yüz tanıma yoktur. Kayıtlar varsayılan olarak 7 gün sonra silinir.
+- Yüz tanıma yoktur. Kayıtlar varsayılan olarak 7 gün sonra silinir; `securita run` bunu başlangıçta ve çalışırken saatte bir (`storage.purge_interval_s`) uygular.
 
 ## Hızlı başlangıç
 
@@ -32,5 +33,6 @@ docker compose up --build
 - Yanlış alarm kaçınılmazdır (ürünü cebine koyup kasada ödeyen müşteri de aynı deseni üretir). Uyarı kanıt ya da suçlama değildir; son kararı insan verir.
 - KVKK aydınlatma yükümlülüğü, mağaza sahibinin yazılı izni, görünür bilgilendirme yazısı ve kısa saklama süresi sizin sorumluluğunuzdadır. Görüntüler yerelde kalmalı ve repoya eklenmemelidir. Bu hukuki tavsiye değildir.
 - Web paneli kimlik doğrulaması ve CSRF koruması içermez; yalnızca varsayılan `127.0.0.1` adresinde güvenlidir.
+- Panel HTMX'i CDN'den (unpkg.com) yükler; internet yoksa liste ve kesitler çalışır, geri bildirim düz form gönderimiyle yine kaydedilir ama sayfa yerinde güncellenmez.
 
 Lisans: Apache-2.0
