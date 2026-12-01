@@ -244,3 +244,51 @@ def test_close_releases_and_stops() -> None:
     with pytest.raises(StopIteration):
         next(src)
     src.close()  # idempotent
+
+
+def test_file_t_never_goes_backwards_after_pos_msec_stall(tmp_path: Path) -> None:
+    p = tmp_path / "x.mp4"
+    p.write_bytes(b"x")
+
+    class PosCapture(FakeCapture):
+        def __init__(self) -> None:
+            super().__init__([True] * 6, {int(cv2.CAP_PROP_FPS): 10.0})
+            self._pos = iter([0.0, 500.0, 1000.0, 1000.0, 1000.0, 1000.0])
+
+        def get(self, prop: int) -> float:
+            if prop == int(cv2.CAP_PROP_POS_MSEC):
+                return next(self._pos)
+            return super().get(prop)
+
+    ts = [f.t for f in open_source(str(p), capture_factory=lambda _t: PosCapture())]
+    assert all(b > a for a, b in zip(ts, ts[1:], strict=False))
+    assert ts[:3] == pytest.approx([0.0, 0.5, 1.0])
+    assert ts[3:] == pytest.approx([1.1, 1.2, 1.3])
+
+
+def test_live_t_strictly_increasing_with_repeated_clock() -> None:
+    ticks = iter([5.0, 5.0, 5.0, 5.0, 5.2])
+    src = open_source(
+        "0", capture_factory=lambda _t: FakeCapture([True] * 3), clock=lambda: next(ticks)
+    )
+    ts = [f.t for f in src]
+    assert all(b > a for a, b in zip(ts, ts[1:], strict=False))
+
+
+def test_rtsp_factory_exception_counts_as_failed_attempt() -> None:
+    calls = {"n": 0}
+
+    def factory(_t: str | int) -> FakeCapture:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return FakeCapture([], opened=False)
+        if calls["n"] == 2:
+            raise OSError("boom")
+        if calls["n"] == 3:
+            return FakeCapture([True])
+        return FakeCapture([], opened=False)
+
+    sleeps: list[float] = []
+    src = open_source("rtsp://cam/1", capture_factory=factory, sleep=sleeps.append, max_retries=5)
+    assert len(list(src)) == 1
+    assert sleeps[:2] == [1, 2]

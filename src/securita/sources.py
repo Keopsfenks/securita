@@ -78,6 +78,7 @@ class FrameSource(Iterator[Frame]):
         self._recent: deque[float] = deque()
         self._last_t = -math.inf
         self._use_fps_fallback = False
+        self._retries = 0
 
         self._cap: Capture | None = capture_factory(target)
         if not self._cap.isOpened() and kind is not SourceKind.RTSP:
@@ -99,7 +100,7 @@ class FrameSource(Iterator[Frame]):
         raise StopIteration
 
     def _make_frame(self, cap: Capture | None, image: np.ndarray) -> Frame:
-        t = self._timestamp(cap)
+        t = max(self._timestamp(cap), self._last_t + 1e-6)
         index = self._index
         self._index += 1
         self._last_t = t
@@ -117,7 +118,7 @@ class FrameSource(Iterator[Frame]):
             if math.isfinite(t) and (t > self._last_t or self._index == 0):
                 return t
             self._use_fps_fallback = True
-        return self._index / self._fps
+        return self._last_t + 1.0 / self._fps if self._index else 0.0
 
     def _read_fps(self) -> float:
         assert self._cap is not None
@@ -125,8 +126,6 @@ class FrameSource(Iterator[Frame]):
         return fps if math.isfinite(fps) and fps > 0 else _DEFAULT_FPS
 
     # -- reconnect ---------------------------------------------------------
-    _retries = 0
-
     def _reconnect(self) -> bool:
         """Re-open a live network stream with exponential backoff (1, 2, 4 ... 30 s)."""
         if self._cap is not None:
@@ -140,7 +139,10 @@ class FrameSource(Iterator[Frame]):
             self._sleep(delay)
             if self._closed:
                 return False
-            cap = self._factory(self._target)
+            try:
+                cap = self._factory(self._target)
+            except Exception:  # noqa: BLE001 - a failed attempt, retried with backoff
+                continue
             if cap.isOpened():
                 self._cap = cap
                 return True
