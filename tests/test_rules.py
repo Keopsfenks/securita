@@ -1,0 +1,129 @@
+from securita.config import RuleConfig
+from securita.rules import RuleEngine
+from securita.types import Alert, AlertLevel, Event, EventType
+
+C = EventType.CONCEALMENT
+X = EventType.EXIT
+K = EventType.CHECKOUT_VISIT
+L = EventType.LOITERING
+
+
+def ev(t: float, type_: EventType, track: int = 1) -> Event:
+    return Event(track_id=track, type=type_, t=t)
+
+
+def run(engine: RuleEngine, events: list[Event]) -> list[Alert]:
+    out = []
+    for e in events:
+        a = engine.process(e)
+        if a is not None:
+            out.append(a)
+    return out
+
+
+def make(has_zones: bool = True) -> RuleEngine:
+    return RuleEngine("cam", RuleConfig(), has_zones)
+
+
+def test_concealment_alone_medium() -> None:
+    alerts = run(make(), [ev(1, C)])
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert (a.level, a.score, a.reasons) == (AlertLevel.MEDIUM, 0.5, (C,))
+    assert (a.camera_id, a.track_id, a.t) == ("cam", 1, 1)
+
+
+def test_exit_after_concealment_high() -> None:
+    alerts = run(make(), [ev(1, C), ev(2, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+    assert alerts[1].score == 1.0
+    assert alerts[1].reasons == (C, X)
+    assert alerts[1].track_id == 1
+
+
+def test_checkout_prevents_high() -> None:
+    alerts = run(make(), [ev(1, C), ev(2, K), ev(3, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM]
+
+
+def test_loitering_alone_no_alert_and_with_concealment() -> None:
+    e = make()
+    assert run(e, [ev(1, L)]) == []
+    alerts = run(e, [ev(2, C)])
+    assert len(alerts) == 1
+    assert alerts[0].level == AlertLevel.MEDIUM
+    assert alerts[0].score == 0.7
+    assert alerts[0].reasons == (L, C)
+
+
+def test_no_zones_exit_never_fires() -> None:
+    alerts = run(make(has_zones=False), [ev(1, C), ev(2, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM]
+
+
+def test_cooldown_blocks_second_concealment() -> None:
+    e = make()
+    assert len(run(e, [ev(0, C), ev(5, C)])) == 1
+    assert len(run(e, [ev(10.5, C)])) == 1
+
+
+def test_concealment_after_cooldown_new_alert() -> None:
+    alerts = run(make(), [ev(0, C), ev(11, C)])
+    assert len(alerts) == 2
+    assert alerts[1].score == 0.5
+
+
+def test_duplicate_wrist_concealment_one_alert() -> None:
+    assert len(run(make(), [ev(1.0, C), ev(1.1, C)])) == 1
+
+
+def test_exit_before_concealment_ignored_then_high() -> None:
+    alerts = run(make(), [ev(0, X), ev(1, C), ev(2, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+
+
+def test_checkout_then_new_concealment_then_exit_high() -> None:
+    alerts = run(make(), [ev(0, C), ev(1, K), ev(2, X), ev(20, C), ev(21, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.MEDIUM, AlertLevel.HIGH]
+
+
+def test_exit_high_emits_during_cooldown_once() -> None:
+    alerts = run(make(), [ev(0, C), ev(1, X), ev(2, X), ev(3, C)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+
+
+def test_loitering_after_alert_does_not_emit() -> None:
+    e = make()
+    assert len(run(e, [ev(0, C)])) == 1
+    assert run(e, [ev(1, L)]) == []
+
+
+def test_shelf_reach_ignored() -> None:
+    assert run(make(), [ev(1, EventType.SHELF_REACH)]) == []
+
+
+def test_tracks_independent() -> None:
+    alerts = run(make(), [ev(0, C, 1), ev(1, C, 2)])
+    assert [a.track_id for a in alerts] == [1, 2]
+
+
+def test_track_state_expires() -> None:
+    e = make()
+    run(e, [ev(0, L)])
+    e.expire(100.0)
+    alerts = run(e, [ev(100.0, C)])
+    assert alerts[0].score == 0.5
+    assert alerts[0].reasons == (C,)
+
+
+def test_expire_keeps_recent_state() -> None:
+    e = make()
+    run(e, [ev(0, L)])
+    e.expire(3.0)
+    assert run(e, [ev(3.5, C)])[0].score == 0.7
+
+
+def test_stale_state_dropped_lazily_on_process() -> None:
+    e = make()
+    run(e, [ev(0, L)])
+    assert run(e, [ev(50, C)])[0].score == 0.5
