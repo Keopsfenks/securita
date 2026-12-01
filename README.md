@@ -26,7 +26,7 @@ Securita does not decide anything. It watches a camera, turns people into skelet
 
 ## Demo
 
-`docs/demo.gif` is a placeholder: it will be recorded from clips staged with consenting actors (see [docs/labeling.md](docs/labeling.md)). No footage is committed to this repository.
+`docs/demo.gif` is a placeholder: it will be recorded from clips staged with consenting actors (see [Evaluation](#evaluation)). No footage is committed to this repository.
 
 ## How it works
 
@@ -125,7 +125,7 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 
 ## Evaluation
 
-**Method.** `securita eval` runs the full pipeline (no clips, no database) on each labeled video and compares alert times with the labeled `CONCEALMENT` intervals. Only new incidents count; upgrades of an existing alert do not. A prediction matches a truth interval when it falls within the interval +/- 2 s, and each truth and prediction matches at most once. Precision or recall is 1.0 when its denominator is 0. The table also reports false alarms per hour (FA/h). Label format and staging guidance: [docs/labeling.md](docs/labeling.md).
+**Method.** `securita eval` runs the full pipeline (no clips, no database) on each labeled video and compares alert times with the labeled `CONCEALMENT` intervals. Only new incidents count; upgrades of an existing alert do not. A prediction matches a truth interval when it falls within the interval +/- 2 s, and each truth and prediction matches at most once. Precision or recall is 1.0 when its denominator is 0. The table also reports false alarms per hour (FA/h). Labels are one JSON file per video: `{"video": "x.mp4", "events": [{"start": 4.0, "end": 6.5, "type": "CONCEALMENT"}]}`, with `video` relative to the JSON file and `"events": []` for normal-only videos. Stage clips with consenting actors, include hard negatives (putting items in a basket, returning items, pocketing a phone), and never commit footage.
 
 **Results.** Not measured yet: no labeled footage exists in this repository.
 
