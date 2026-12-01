@@ -161,3 +161,46 @@ def test_second_episode_after_checkout() -> None:
 def test_cooldown_boundary_inclusive_at_exact_cooldown() -> None:
     assert len(run(make(), [ev(0, C), ev(10.0, C)])) == 2
     assert len(run(make(), [ev(0, C), ev(9.99, C)])) == 1
+
+
+def test_episode_and_is_upgrade_flags() -> None:
+    alerts = run(make(), [ev(0, C), ev(1, X), ev(11, C), ev(12, X)])
+    assert [(a.episode, a.is_upgrade) for a in alerts] == [
+        (1, False),
+        (1, True),
+        (2, False),
+        (2, True),
+    ]
+
+
+def test_exit_high_without_prior_alert_is_not_upgrade() -> None:
+    rules = RuleConfig(alert_threshold=0.6)  # concealment alone stays silent
+    alerts = run(RuleEngine("cam", rules, True), [ev(0, C), ev(1, X)])
+    assert [(a.level, a.episode, a.is_upgrade) for a in alerts] == [(AlertLevel.HIGH, 1, False)]
+
+
+def test_repeat_concealment_same_episode_is_new_alert_not_upgrade() -> None:
+    alerts = run(make(), [ev(0, C), ev(11, C), ev(12, X)])
+    assert [(a.level, a.episode, a.is_upgrade) for a in alerts] == [
+        (AlertLevel.MEDIUM, 1, False),
+        (AlertLevel.MEDIUM, 1, False),
+        (AlertLevel.HIGH, 1, True),
+    ]
+
+
+def test_no_new_episode_within_cooldown_of_last_alert() -> None:
+    # C0 -> MEDIUM, X1 -> HIGH; a concealment at 3 s must not re-arm EXIT for a second HIGH.
+    alerts = run(make(), [ev(0, C), ev(1, X), ev(3, C), ev(4, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+    # After the cooldown a new episode may start again.
+    e = make()
+    later = run(e, [ev(0, C), ev(1, X), ev(11, C), ev(12, X)])
+    assert [a.episode for a in later] == [1, 1, 2, 2]
+
+
+def test_expire_returns_dropped_ids() -> None:
+    e = make()
+    run(e, [ev(0, C, 1), ev(0, C, 2)])
+    assert e.expire(3.0, [1]) == set()
+    assert e.expire(6.0, [1]) == {2}
+    assert e.expire(7.0, [1]) == set()

@@ -59,3 +59,7 @@ class Alert:
     level: AlertLevel
     score: float
     reasons: tuple[EventType, ...]
+    # Per-track rule-engine episode (starts at 1); alerts of one episode are one incident.
+    episode: int = 1
+    # True for the HIGH emitted on EXIT for an episode that already produced an alert.
+    is_upgrade: bool = False

@@ -4,12 +4,15 @@ The score is a sum of component flags (each counts at most once per track), not 
 running accumulator. Pure logic, no I/O.
 
 An episode runs from a CONCEALMENT until a counted EXIT or a CHECKOUT_VISIT; a
-CONCEALMENT after that starts a fresh episode. Any emitted alert, including a HIGH
-upgrade, restarts the per-track cooldown. The cooldown is exclusive: an alert is
-allowed at exactly ``cooldown_s`` after the previous one.
+CONCEALMENT after that starts a fresh episode (``Alert.episode`` counts them per track),
+but never within ``cooldown_s`` of the track's last alert. Any emitted alert, including
+a HIGH upgrade, restarts the per-track cooldown. The cooldown is exclusive: an alert is
+allowed at exactly ``cooldown_s`` after the previous one. The HIGH emitted on EXIT for an
+episode that already alerted has ``is_upgrade=True``: it belongs to the same incident.
 
 Track state lives while the track is live: the pipeline calls ``expire(t, live_ids)``
-every frame, which refreshes live tracks and drops those unseen for ``track_ttl_s``.
+every frame, which refreshes live tracks and drops (and returns) those unseen for
+``track_ttl_s``.
 """
 
 from collections.abc import Collection
@@ -27,6 +30,8 @@ class _TrackState:
     exit_flag: bool = False
     loitering: bool = False
     last_alert_t: float | None = None
+    episode: int = 0  # 0 until the first CONCEALMENT
+    episode_alerted: bool = False
     reasons: list[EventType] = field(default_factory=list)
 
     def add_reason(self, reason: EventType) -> None:
@@ -50,8 +55,19 @@ class RuleEngine:
         )
         return round(total, 2)
 
-    def _alert(self, s: _TrackState, event: Event, score: float, level: AlertLevel) -> Alert:
+    def _in_cooldown(self, s: _TrackState, t: float) -> bool:
+        return s.last_alert_t is not None and t - s.last_alert_t < self.rules.cooldown_s
+
+    def _alert(
+        self,
+        s: _TrackState,
+        event: Event,
+        score: float,
+        level: AlertLevel,
+        is_upgrade: bool = False,
+    ) -> Alert:
         s.last_alert_t = event.t
+        s.episode_alerted = True
         return Alert(
             camera_id=self.camera_id,
             track_id=event.track_id,
@@ -59,6 +75,8 @@ class RuleEngine:
             level=level,
             score=score,
             reasons=tuple(s.reasons),
+            episode=s.episode,
+            is_upgrade=is_upgrade,
         )
 
     def process(self, event: Event) -> Alert | None:
@@ -82,18 +100,21 @@ class RuleEngine:
 
         if event.type == EventType.CONCEALMENT:
             if state.concealed and (state.exit_flag or state.checkout_since_concealment):
+                if self._in_cooldown(state, event.t):
+                    return None  # too soon after the last alert to open a new episode
                 state.exit_flag = False
                 state.reasons = [EventType.LOITERING] if state.loitering else []
+                state.concealed = False
+            if not state.concealed:
+                state.episode += 1
+                state.episode_alerted = False
             state.concealed = True
             state.checkout_since_concealment = False
             state.add_reason(EventType.CONCEALMENT)
             score = self._score(state)
             if score < self.rules.alert_threshold:
                 return None
-            if (
-                state.last_alert_t is not None
-                and event.t - state.last_alert_t < self.rules.cooldown_s
-            ):
+            if self._in_cooldown(state, event.t):
                 return None
             level = AlertLevel.HIGH if score >= self.rules.high_threshold else AlertLevel.MEDIUM
             return self._alert(state, event, score, level)
@@ -110,13 +131,19 @@ class RuleEngine:
             state.add_reason(EventType.EXIT)
             score = self._score(state)
             if score >= self.rules.high_threshold:
-                return self._alert(state, event, score, AlertLevel.HIGH)
+                return self._alert(
+                    state, event, score, AlertLevel.HIGH, is_upgrade=state.episode_alerted
+                )
         return None
 
-    def expire(self, t: float, live_track_ids: Collection[int]) -> None:
+    def expire(self, t: float, live_track_ids: Collection[int]) -> set[int]:
+        """Refresh live tracks, drop those unseen for ``track_ttl_s``; return dropped ids."""
         ttl = self.rules.track_ttl_s
+        dropped: set[int] = set()
         for tid, st in list(self._tracks.items()):
             if tid in live_track_ids:
                 st.last_seen = t
             elif t - st.last_seen > ttl:
                 del self._tracks[tid]
+                dropped.add(tid)
+        return dropped
