@@ -21,7 +21,9 @@ services:
     restart: "no"
 
   web:
+    # Reuses the image built by the pipeline service; never pulled from a registry.
     image: securita:demo
+    pull_policy: never
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     command: ["web", "--config", "config/demo.yaml"]
     ports:

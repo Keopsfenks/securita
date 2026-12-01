@@ -1,5 +1,7 @@
 """Interactive zone editor: draw polygons on a camera frame and save them to the YAML config."""
 
+import os
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -29,7 +31,8 @@ def apply_zones(config_path: str | Path, camera_id: str, zones: list[ZoneConfig]
     The file is loaded as a plain mapping and written with ``yaml.safe_dump``, so the
     other cameras and top-level keys keep their values. YAML comments are NOT preserved.
     The resulting document is validated with :class:`AppConfig` before anything is written,
-    so an invalid zone never reaches disk. Raises ``KeyError`` for an unknown camera id.
+    so an invalid zone never reaches disk. The write is atomic (temporary file in the same
+    directory, then ``os.replace``). Raises ``KeyError`` for an unknown camera id.
     """
     path = Path(config_path)
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -51,7 +54,20 @@ def apply_zones(config_path: str | Path, camera_id: str, zones: list[ZoneConfig]
         for z in zones
     ]
     AppConfig.model_validate(raw)
-    path.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    _atomic_write(path, yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so readers see either the old or the new file."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class ZoneEditorState:

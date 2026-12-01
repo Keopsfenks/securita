@@ -148,3 +148,40 @@ def test_request_close_needs_three_points_and_is_cleared_by_new_point() -> None:
 
     state.add_point((9.0, 9.0))
     assert state.awaiting_kind is False
+
+
+def test_apply_zones_writes_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import securita.zone_editor as ze
+
+    path = _write_config(tmp_path)
+    calls: list[tuple[str, str]] = []
+    real_replace = ze.os.replace
+
+    def spy(src, dst) -> None:
+        calls.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(ze.os, "replace", spy)
+    apply_zones(path, "cam1", [ZoneConfig(name="exit_1", kind="exit", polygon=SQUARE)])
+    assert len(calls) == 1
+    src, dst = calls[0]
+    assert Path(dst) == path and Path(src).parent == path.parent
+    assert load_config(path).cameras[0].zones[0].name == "exit_1"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cfg.yaml"]  # no temp file left
+
+
+def test_apply_zones_failed_write_keeps_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import securita.zone_editor as ze
+
+    path = _write_config(tmp_path)
+
+    def fail(src, dst) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ze.os, "replace", fail)
+    with pytest.raises(OSError):
+        apply_zones(path, "cam1", [])
+    assert path.read_text(encoding="utf-8") == CONFIG_TEXT
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cfg.yaml"]
