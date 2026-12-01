@@ -5,6 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from securita.clips import ClipRecorder
 from securita.config import AppConfig
@@ -109,7 +110,9 @@ class Pipeline:
                 for alert in alerts:
                     last_alert_t[alert.track_id] = alert.t
                     if store is not None and recorder is not None:
-                        self._handle_alert(alert, store, recorder, pre_s + post_s, on_alert)
+                        self._handle_alert(
+                            alert, store, recorder, pre_s + post_s, on_alert, annotated
+                        )
                     else:
                         self._handle_alert_dry(alert, pre_s + post_s, last_new_t, on_alert)
 
@@ -130,6 +133,15 @@ class Pipeline:
                         source.close()
                     if show:
                         cv2.destroyAllWindows()
+                    self._close_notifier()
+
+    def _close_notifier(self) -> None:
+        close = getattr(self.notifier, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                log.exception("notifier close failed")
 
     @staticmethod
     def _fps(source: FrameSource | None) -> float:
@@ -142,7 +154,9 @@ class Pipeline:
         recorder: ClipRecorder,
         window_s: float,
         on_alert: AlertCallback | None,
+        snapshot: np.ndarray | None = None,
     ) -> None:
+        """Store/clip the alert, then notify. ``snapshot`` must be the face-blurred frame."""
         existing_id = store.upgrade_recent(alert, window_s)
         clip_path: Path | None
         if existing_id is not None:
@@ -165,7 +179,7 @@ class Pipeline:
                 log.exception("on_alert callback failed")
         if self.notifier is not None:
             try:
-                self.notifier.send(alert, clip_path)
+                self.notifier.send(alert, clip_path, snapshot)
             except Exception:
                 log.exception("notifier failed")
 

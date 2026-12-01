@@ -125,12 +125,52 @@ def test_notifier_error_does_not_stop_pipeline(config_path: Path) -> None:
     config = load_config(config_path)
 
     class Boom:
-        def send(self, alert: Alert, clip_path: Path | None) -> None:
+        def send(self, alert: Alert, clip_path: Path | None, snapshot: np.ndarray | None) -> None:
             raise RuntimeError("telegram down")
 
     Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), notifier=Boom()).run()
     with AlertStore(Path(config.storage.db_path)) as store:
         assert len(store.list()) == 1
+
+
+class CaptureNotifier:
+    def __init__(self) -> None:
+        self.snapshots: list[np.ndarray] = []
+        self.closed = False
+
+    def send(self, alert: Alert, clip_path: Path | None, snapshot: np.ndarray | None) -> None:
+        assert snapshot is not None
+        self.snapshots.append(snapshot.copy())
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_snapshot_is_blurred_annotated_frame_and_notifier_closed(tmp_path: Path) -> None:
+    noise = np.random.default_rng(1).integers(0, 256, size=(H, W, 3), dtype=np.uint8)
+    video = tmp_path / "noisy.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (W, H))
+    for _ in range(5 * FPS):
+        writer.write(noise)
+    writer.release()
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video)), encoding="utf-8")
+    config = load_config(path)
+
+    notifier = CaptureNotifier()
+    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), notifier=notifier).run()
+
+    assert len(notifier.snapshots) == 1
+    snap = notifier.snapshots[0]
+    assert snap.shape == (H, W, 3)
+    # Same face box as test_clip_faces_blurred_from_first_frame; raw noise has std ~74.
+    # The snapshot is the annotated frame, so the skeleton overlay keeps some contrast
+    # (measured ~25 after blur), hence a looser bound than the pre-roll test's /4.
+    face_raw = noise[160:235, 600:680].astype(float)
+    face_snap = snap[160:235, 600:680].astype(float)
+    assert face_raw.std() > 50
+    assert face_snap.std() < face_raw.std() / 2
+    assert notifier.closed
 
 
 def test_unknown_camera_raises(config_path: Path) -> None:
