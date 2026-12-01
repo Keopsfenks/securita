@@ -32,6 +32,11 @@ class ZoneMap:
     def __init__(self, zones: Sequence[ZoneConfig]) -> None:
         self._zones = [Zone(z) for z in zones]
 
+    @property
+    def zones(self) -> list[Zone]:
+        """All zones in configuration order (a copy; mutating it does not affect the map)."""
+        return list(self._zones)
+
     def zones_at(self, pt: Point) -> list[Zone]:
         return [z for z in self._zones if z.contains(pt)]
 
