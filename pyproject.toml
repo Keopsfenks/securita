@@ -47,3 +47,6 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pyright]
 include = ["src", "tests"]
 typeCheckingMode = "basic"
+
+[tool.pytest.ini_options]
+markers = ["model: needs ONNX model weights; run with SECURITA_RUN_MODEL_TESTS=1"]
