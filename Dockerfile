@@ -9,17 +9,16 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /bin/uv
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \n    HOME=/tmp \n    XDG_CACHE_HOME=/cache
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
-# Non-root user. The home directory holds the rtmlib model cache (downloaded on first use).
-RUN useradd --create-home --uid 1000 securita \
-    && mkdir -p /app/data /app/clips /home/securita/.cache \
-    && chown -R securita:securita /app/data /app/clips /home/securita
+# Non-root user (compose overrides the uid/gid with the host user's). /cache holds the rtmlib
+# model cache (downloaded on first use) and is world-writable so any uid can use it.
+RUN useradd --create-home --uid 1000 securita     && mkdir -p /app/data /app/clips /cache     && chown securita:securita /app/data /app/clips     && chmod 1777 /cache
 USER securita
 
 ENTRYPOINT ["uv", "run", "--no-sync", "securita"]

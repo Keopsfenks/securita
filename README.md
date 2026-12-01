@@ -84,8 +84,11 @@ Commands:
 The repository ships no video. Put footage you have the right to use at `data/demo.mp4`, or add a source whose license you have checked to `config/demo_sources.yaml` and run `uv run python scripts/fetch_demo.py` (https only; prints the license; verifies `sha256` if given).
 
 ```bash
-docker compose up --build
+mkdir -p data clips
+docker compose up --build            # on Linux: UID=$(id -u) GID=$(id -g) docker compose up --build
 ```
+
+The containers run as your host user (`UID`/`GID`, default 1000) so they can write to `./data` and `./clips`. If `data/demo.mp4` is missing, the `pipeline` service exits with a "Video file not found" error while the `web` panel still starts (empty). Telegram can be enabled by exporting `SECURITA_TELEGRAM_BOT_TOKEN` and `SECURITA_TELEGRAM_CHAT_ID` and setting `telegram.enabled: true` in `config/demo.yaml`.
 
 This builds a CPU image and starts two services sharing `./data` and `./clips`: `pipeline` runs `securita run --config config/demo.yaml --camera demo` (faces blurred), and `web` serves the panel at <http://127.0.0.1:8000>. The port is published on localhost only. The first run downloads pose model weights into a Docker volume. The zones in `config/demo.yaml` are placeholders; for real footage draw your own with `securita zones` outside the container.
 

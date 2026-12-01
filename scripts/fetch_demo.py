@@ -38,19 +38,21 @@ def fetch(source: dict[str, str], out: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".part")
     digest = hashlib.sha256()
-    with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
-        response.raise_for_status()
-        if urlparse(str(response.url)).scheme != "https":
-            raise ValueError(f"refusing redirect to non-https URL: {response.url}")
-        with tmp.open("wb") as fh:
-            for chunk in response.iter_bytes():
-                digest.update(chunk)
-                fh.write(chunk)
-    expected = source.get("sha256")
-    if expected and digest.hexdigest().lower() != expected.lower():
-        tmp.unlink()
-        raise ValueError(f"sha256 mismatch: expected {expected}, got {digest.hexdigest()}")
-    tmp.replace(out)
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
+            response.raise_for_status()
+            if urlparse(str(response.url)).scheme != "https":
+                raise ValueError(f"refusing redirect to non-https URL: {response.url}")
+            with tmp.open("wb") as fh:
+                for chunk in response.iter_bytes():
+                    digest.update(chunk)
+                    fh.write(chunk)
+        expected = source.get("sha256")
+        if expected and digest.hexdigest().lower() != expected.lower():
+            raise ValueError(f"sha256 mismatch: expected {expected}, got {digest.hexdigest()}")
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
     print(f"Saved {out}")
 
 

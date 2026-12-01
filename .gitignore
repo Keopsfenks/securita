@@ -1,5 +1,7 @@
-data/
-clips/
+data/*
+!data/.gitkeep
+clips/*
+!clips/.gitkeep
 *.db
 .venv/
 __pycache__/
