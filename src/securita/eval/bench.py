@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from securita.pose import PoseEstimator
+from securita.pose import PoseEstimator, trackable
 from securita.sources import open_source
 from securita.tracking import PersonTracker
 
@@ -44,7 +44,7 @@ def measure_fps(
                 break
             start = time.perf_counter()
             poses = estimator.estimate(frame.image)
-            tracker.update(poses, frame.t)
+            tracker.update([p for p in poses if trackable(p)], frame.t)
             took = time.perf_counter() - start
             if i >= warmup:
                 measured += 1
