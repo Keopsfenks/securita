@@ -30,6 +30,7 @@ CREATE INDEX IF NOT EXISTS idx_alerts_cam_track ON alerts (camera_id, track_id, 
 CREATE INDEX IF NOT EXISTS idx_alerts_wall ON alerts (t_wall, id);
 """
 
+_LEVEL_RANK = {AlertLevel.MEDIUM: 1, AlertLevel.HIGH: 2}
 _COLUMNS = "id, camera_id, track_id, t, t_wall, level, score, reasons, clip_path, feedback"
 
 
@@ -133,26 +134,36 @@ class AlertStore:
         if cur.rowcount == 0:
             raise KeyError(alert_id)
 
-    def upgrade_recent(self, alert: Alert, window_s: float) -> int | None:
-        """Update the row for the same camera+track whose source time is within
-        ``window_s`` before ``alert.t``; return its id, or None if there is none."""
+    def upgrade_recent(
+        self, alert: Alert, window_s: float, now: datetime | None = None
+    ) -> int | None:
+        """Find the row for the same camera+track within ``window_s`` before ``alert.t``
+        (source time) that was also added within ``window_s`` of wall-clock ``now``.
+
+        Returns its id (the same incident, so no new clip is needed) or None. The row is
+        updated only if the alert is an upgrade: higher level, or equal level and higher score.
+        """
+        wall_cutoff = (_utc(now) - timedelta(seconds=window_s)).isoformat()
         row = self._conn.execute(
-            "SELECT id FROM alerts WHERE camera_id = ? AND track_id = ?"
-            " AND t <= ? AND t >= ? ORDER BY t DESC, id DESC LIMIT 1",
-            (alert.camera_id, alert.track_id, alert.t, alert.t - window_s),
+            "SELECT id, level, score FROM alerts WHERE camera_id = ? AND track_id = ?"
+            " AND t <= ? AND t >= ? AND t_wall >= ? ORDER BY t DESC, id DESC LIMIT 1",
+            (alert.camera_id, alert.track_id, alert.t, alert.t - window_s, wall_cutoff),
         ).fetchone()
         if row is None:
             return None
-        self._conn.execute(
-            "UPDATE alerts SET level = ?, score = ?, reasons = ? WHERE id = ?",
-            (
-                alert.level.value,
-                alert.score,
-                json.dumps([str(r) for r in alert.reasons]),
-                row["id"],
-            ),
-        )
-        self._conn.commit()
+        old_rank = _LEVEL_RANK[AlertLevel(row["level"])]
+        new_rank = _LEVEL_RANK[alert.level]
+        if new_rank > old_rank or (new_rank == old_rank and alert.score > row["score"]):
+            self._conn.execute(
+                "UPDATE alerts SET level = ?, score = ?, reasons = ? WHERE id = ?",
+                (
+                    alert.level.value,
+                    alert.score,
+                    json.dumps([str(r) for r in alert.reasons]),
+                    row["id"],
+                ),
+            )
+            self._conn.commit()
         return int(row["id"])
 
     def purge_older_than(self, days: float, now: datetime | None = None) -> int:

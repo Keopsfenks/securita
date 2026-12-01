@@ -79,7 +79,7 @@ def test_upgrade_updates_existing_row(store: AlertStore) -> None:
     up = _alert(
         t=14.0, level=AlertLevel.HIGH, score=1.0, reasons=(EventType.CONCEALMENT, EventType.EXIT)
     )
-    assert store.upgrade_recent(up, window_s=10.0) == aid
+    assert store.upgrade_recent(up, window_s=10.0, now=NOW) == aid
     rec = store.get(aid)
     assert rec is not None
     assert rec.level == AlertLevel.HIGH and rec.score == 1.0
@@ -90,9 +90,37 @@ def test_upgrade_updates_existing_row(store: AlertStore) -> None:
 def test_upgrade_no_match(store: AlertStore) -> None:
     store.add(_alert(t=10.0), "c.mp4", now=NOW)
     high = _alert(t=14.0, level=AlertLevel.HIGH, score=1.0)
-    assert store.upgrade_recent(_alert(t=25.0, level=AlertLevel.HIGH), 10.0) is None  # too late
-    assert store.upgrade_recent(_alert(t=14.0, track_id=2), 10.0) is None  # other track
+    assert (
+        store.upgrade_recent(_alert(t=25.0, level=AlertLevel.HIGH), 10.0, now=NOW) is None
+    )  # too late
+    assert store.upgrade_recent(_alert(t=14.0, track_id=2), 10.0, now=NOW) is None  # other track
     other_cam = Alert("cam2", 1, 14.0, AlertLevel.HIGH, 1.0, ())
-    assert store.upgrade_recent(other_cam, 10.0) is None
-    assert store.upgrade_recent(_alert(t=5.0), 10.0) is None  # alert before source row
-    assert store.upgrade_recent(high, 10.0) is not None
+    assert store.upgrade_recent(other_cam, 10.0, now=NOW) is None
+    assert store.upgrade_recent(_alert(t=5.0), 10.0, now=NOW) is None  # alert before source row
+    assert store.upgrade_recent(high, 10.0, now=NOW) is not None
+
+
+def test_upgrade_ignores_old_wall_time_row(store: AlertStore) -> None:
+    store.add(_alert(t=100.0), "old.mp4", now=NOW - timedelta(days=1))
+    new = _alert(t=105.0, level=AlertLevel.HIGH, score=1.0)
+    assert store.upgrade_recent(new, 10.0, now=NOW) is None
+    assert store.list()[0].level == AlertLevel.MEDIUM
+
+
+def test_upgrade_never_downgrades(store: AlertStore) -> None:
+    aid = store.add(_alert(t=10.0, level=AlertLevel.HIGH, score=1.0), "c.mp4", now=NOW)
+    low = _alert(t=12.0, level=AlertLevel.MEDIUM, score=0.5, reasons=(EventType.LOITERING,))
+    assert store.upgrade_recent(low, 10.0, now=NOW) == aid
+    rec = store.get(aid)
+    assert rec is not None
+    assert rec.level == AlertLevel.HIGH and rec.score == 1.0 and rec.reasons == ["concealment"]
+
+
+def test_upgrade_equal_level_needs_higher_score(store: AlertStore) -> None:
+    aid = store.add(_alert(t=10.0, score=0.7), "c.mp4", now=NOW)
+    assert store.upgrade_recent(_alert(t=11.0, score=0.5), 10.0, now=NOW) == aid
+    rec = store.get(aid)
+    assert rec is not None and rec.score == 0.7
+    assert store.upgrade_recent(_alert(t=12.0, score=0.8), 10.0, now=NOW) == aid
+    rec = store.get(aid)
+    assert rec is not None and rec.score == 0.8

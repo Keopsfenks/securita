@@ -2,6 +2,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from securita.clips import ClipRecorder, FrameRingBuffer
 from securita.types import Alert, AlertLevel, EventType, Frame
@@ -95,3 +96,35 @@ def test_concurrent_clips_and_fps_fallback(tmp_path: Path) -> None:
     rec.flush()
     assert len(set(paths)) == 2
     assert all(p.exists() and _count_frames(p) > 0 for p in paths)
+
+
+def test_mismatched_frame_size_is_resized(tmp_path: Path) -> None:
+    rec = ClipRecorder(tmp_path, pre_s=1.0, post_s=1.0, fps_provider=lambda: 10.0)
+    path: Path | None = None
+    for i in range(30):
+        f, a = _frame(i, i / 10.0)
+        if i >= 15:
+            a = np.zeros((H * 2, W * 2, 3), dtype=np.uint8)
+        rec.on_frame(f, a)
+        if i == 10:
+            path = rec.start(_alert(1.0))
+    rec.close()
+    assert path is not None
+    cap = cv2.VideoCapture(str(path))
+    ok, img = cap.read()
+    cap.release()
+    assert ok and img.shape[:2] == (H, W)
+    assert _count_frames(path) > 10
+
+
+def test_unopenable_writer_raises(tmp_path: Path) -> None:
+    rec = ClipRecorder(tmp_path / "d", pre_s=1.0, post_s=1.0, fps_provider=lambda: 10.0)
+    f, a = _frame(0, 0.0)
+    rec.on_frame(f, a)
+    (tmp_path / "d").mkdir(exist_ok=True)
+    import shutil
+
+    shutil.rmtree(tmp_path / "d")
+    (tmp_path / "d").write_bytes(b"not a dir")  # clips_dir is a file -> mkdir fails
+    with pytest.raises((RuntimeError, OSError)):
+        rec.start(_alert(0.0))

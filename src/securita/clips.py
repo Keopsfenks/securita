@@ -39,13 +39,22 @@ class _OpenClip:
     end_t: float
     fps: float
     writer: cv2.VideoWriter | None = None
+    size: tuple[int, int] | None = None  # (w, h)
 
     def write(self, annotated: np.ndarray) -> None:
         if self.writer is None:
             h, w = annotated.shape[:2]
-            self.writer = cv2.VideoWriter(
-                str(self.path), cv2.VideoWriter.fourcc(*CODEC), self.fps, (w, h)
+            self.size = (w, h)
+            writer = cv2.VideoWriter(
+                str(self.path), cv2.VideoWriter.fourcc(*CODEC), self.fps, self.size
             )
+            if not writer.isOpened():
+                writer.release()
+                raise RuntimeError(f"could not open video writer for {self.path}")
+            self.writer = writer
+        h, w = annotated.shape[:2]
+        if self.size is not None and (w, h) != self.size:
+            annotated = cv2.resize(annotated, self.size)
         self.writer.write(annotated)
 
     def close(self) -> None:
@@ -77,13 +86,23 @@ class ClipRecorder:
     def on_frame(self, frame: Frame, annotated: np.ndarray) -> None:
         self._buffer.push(frame, annotated)
         still_open: list[_OpenClip] = []
-        for clip in self._open:
-            if frame.t > clip.end_t:
-                clip.close()
-            else:
-                clip.write(annotated)
+        error: Exception | None = None
+        try:
+            for clip in self._open:
+                if frame.t > clip.end_t:
+                    clip.close()
+                    continue
+                try:
+                    clip.write(annotated)
+                except Exception as exc:  # drop the broken clip, keep the others
+                    clip.close()
+                    error = error or exc
+                    continue
                 still_open.append(clip)
-        self._open = still_open
+        finally:
+            self._open = still_open
+        if error is not None:
+            raise error
 
     def start(self, alert: Alert) -> Path:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -106,3 +125,7 @@ class ClipRecorder:
         for clip in self._open:
             clip.close()
         self._open = []
+
+    def close(self) -> None:
+        """Release all resources; equivalent to :meth:`flush`."""
+        self.flush()
