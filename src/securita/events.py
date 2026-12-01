@@ -66,6 +66,10 @@ class EventExtractor:
 
     def update(self, people: list[TrackedPerson], t: float) -> list[Event]:
         events: list[Event] = []
+        # Sweep first so a track returning after > ttl starts from fresh state.
+        ttl = self._rules.track_ttl_s
+        for tid in [k for k, s in self._tracks.items() if t - s.last_seen > ttl]:
+            del self._tracks[tid]
         for person in people:
             state = self._tracks.get(person.track_id)
             if state is None:
@@ -74,9 +78,6 @@ class EventExtractor:
             state.last_seen = t
             self._update_wrists(person, state, t, events)
             self._update_feet(person, state, t, events)
-        ttl = self._rules.track_ttl_s
-        for tid in [k for k, s in self._tracks.items() if t - s.last_seen > ttl]:
-            del self._tracks[tid]
         return events
 
     def _shelf_zone_at(self, pt: Point) -> str | None:
@@ -98,6 +99,7 @@ class EventExtractor:
                 self._wrist_not_visible(person.track_id, name, w, torso, t, events)
                 w.shelf_zone = None
                 w.last_pos = None
+                w.torso_entry_t = None  # never measure a dwell across a gap
                 continue
 
             shelf = self._shelf_zone_at(pos)
@@ -169,10 +171,13 @@ class EventExtractor:
             state.checkout_entry_t = None
             state.checkout_emitted = False
 
-        # Exit: once per track.
-        if "exit" in kinds and not state.exit_emitted:
-            state.exit_emitted = True
-            events.append(Event(person.track_id, EventType.EXIT, t))
+        # Exit: once per entry into the exit zone; re-armed on leaving it.
+        if "exit" in kinds:
+            if not state.exit_emitted:
+                state.exit_emitted = True
+                events.append(Event(person.track_id, EventType.EXIT, t))
+        else:
+            state.exit_emitted = False
 
         # Loitering: dwell in the same shelf zone (by feet), once per stay.
         shelf_names = [z.name for z in zones if z.kind == "shelf"]

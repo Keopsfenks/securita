@@ -170,3 +170,137 @@ def test_stale_track_state_dropped() -> None:
     assert extractor.active_track_count() == 1
     extractor.update([], 6.0)
     assert extractor.active_track_count() == 0
+
+
+# --- fix round 1: boundaries, negatives, TTL and re-arm ---
+
+LOW = {i: 0.05 for i in range(17)}
+TILL = ZoneConfig(name="till", kind="checkout", polygon=rect(500, 500, 800, 700))
+DOOR = ZoneConfig(name="door", kind="exit", polygon=rect(500, 500, 800, 700))
+AWAY = (0.0, -400.0)  # moves the whole person out of the till/door rectangles
+
+
+def test_wrist_resting_in_torso_without_reach_no_fire() -> None:
+    events = run(make_extractor(), lambda t: make_pose(kp={L_WRIST: TORSO_WRIST}), 3.0)
+    assert of_type(events, EventType.CONCEALMENT) == []
+
+
+def test_torso_entry_exactly_at_window_fires() -> None:
+    events = run(make_extractor(), wrist_path(3.1, 4.0), 5.0)  # last shelf frame t=0.1
+    assert len(of_type(events, EventType.CONCEALMENT)) == 1
+
+
+def test_torso_entry_just_after_window_no_fire() -> None:
+    events = run(make_extractor(), wrist_path(3.2, 4.0), 5.0)
+    assert of_type(events, EventType.CONCEALMENT) == []
+
+
+def test_dwell_exactly_half_second_fires() -> None:
+    events = run(make_extractor(), wrist_path(2.0, 2.5), 4.0)
+    assert len(of_type(events, EventType.CONCEALMENT)) == 1
+
+
+def test_dwell_0_4s_no_fire() -> None:
+    events = run(make_extractor(), wrist_path(2.0, 2.4), 4.0)
+    assert of_type(events, EventType.CONCEALMENT) == []
+
+
+def test_wrist_disappearing_far_from_torso_no_fire() -> None:
+    far = (450.0, 600.0)
+
+    def pose_at(t: float) -> PersonPose | None:
+        if t < 0.05:
+            return make_pose(kp={L_WRIST: SHELF_WRIST})
+        if t < 0.35:
+            return make_pose(kp={L_WRIST: far})
+        return make_pose(kp={L_WRIST: far}, score={L_WRIST: 0.1})
+
+    assert of_type(run(make_extractor(), pose_at, 3.0), EventType.CONCEALMENT) == []
+
+
+def test_wrist_disappearing_with_torso_invisible_no_fire() -> None:
+    def pose_at(t: float) -> PersonPose | None:
+        if t < 0.05:
+            return make_pose(kp={L_WRIST: SHELF_WRIST})
+        if t < 0.35:
+            return make_pose(kp={L_WRIST: TORSO_WRIST})
+        return make_pose(kp={L_WRIST: TORSO_WRIST}, score={L_WRIST: 0.1, 5: 0.1})
+
+    assert of_type(run(make_extractor(), pose_at, 3.0), EventType.CONCEALMENT) == []
+
+
+def test_both_wrists_conceal_in_same_motion_fire_per_wrist() -> None:
+    def pose_at(t: float) -> PersonPose | None:
+        if t <= 0.1 + 1e-9:
+            return make_pose(kp={9: SHELF_WRIST, 10: (520.0, 400.0)})
+        if 2.0 - 1e-9 <= t <= 2.6 + 1e-9:
+            return make_pose(kp={9: (630.0, 350.0), 10: (650.0, 350.0)})
+        return make_pose()
+
+    events = run(make_extractor(), pose_at, 4.0)
+    assert sorted(e.detail for e in of_type(events, EventType.CONCEALMENT)) == [
+        "l_wrist",
+        "r_wrist",
+    ]
+    assert len(of_type(events, EventType.SHELF_REACH)) == 2
+
+
+def test_track_absent_few_frames_within_ttl_keeps_state() -> None:
+    inner = wrist_path(2.0, 3.0)
+
+    def pose_at(t: float) -> PersonPose | None:
+        return None if 0.15 < t < 1.95 else inner(t)
+
+    events = run(make_extractor(), pose_at, 4.0)
+    assert len(of_type(events, EventType.CONCEALMENT)) == 1
+
+
+def test_long_torso_dwell_fires_once() -> None:
+    events = run(make_extractor(), wrist_path(2.0, 6.0), 8.0)
+    assert len(of_type(events, EventType.CONCEALMENT)) == 1
+
+
+def test_checkout_rearms_after_leaving_zone() -> None:
+    zm = ZoneMap([TILL])
+
+    def pose_at(t: float) -> PersonPose | None:
+        return make_pose(offset=AWAY) if 4.0 <= t < 5.0 else make_pose()
+
+    events = run(make_extractor(zm), pose_at, 9.0)
+    assert len(of_type(events, EventType.CHECKOUT_VISIT)) == 2
+
+
+def test_exit_rearms_after_leaving_zone() -> None:
+    zm = ZoneMap([DOOR])
+
+    def pose_at(t: float) -> PersonPose | None:
+        return make_pose(offset=AWAY) if 1.0 <= t < 2.0 else make_pose()
+
+    events = run(make_extractor(zm), pose_at, 3.0)
+    assert len(of_type(events, EventType.EXIT)) == 2
+
+
+def test_torso_dwell_not_measured_across_invisible_gap() -> None:
+    def pose_at(t: float) -> PersonPose | None:
+        if t <= 0.1 + 1e-9:
+            return make_pose(kp={L_WRIST: SHELF_WRIST})
+        if 2.0 - 1e-9 <= t <= 2.2 + 1e-9 or 2.5 - 1e-9 <= t <= 2.6 + 1e-9:
+            return make_pose(kp={L_WRIST: TORSO_WRIST})
+        if 2.3 - 1e-9 <= t <= 2.4 + 1e-9:
+            return make_pose(score=LOW)
+        return make_pose()
+
+    events = run(make_extractor(), pose_at, 4.0)
+    assert of_type(events, EventType.CONCEALMENT) == []
+
+
+def test_track_returning_after_ttl_loitering_starts_fresh() -> None:
+    extractor = make_extractor()
+    extractor.update([TrackedPerson(1, make_pose())], 0.0)
+    assert extractor.update([TrackedPerson(1, make_pose())], 100.0) == []
+
+
+def test_track_returning_after_ttl_checkout_starts_fresh() -> None:
+    extractor = make_extractor(ZoneMap([TILL]))
+    extractor.update([TrackedPerson(1, make_pose())], 0.0)
+    assert extractor.update([TrackedPerson(1, make_pose())], 100.0) == []
