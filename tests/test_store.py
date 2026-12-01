@@ -124,3 +124,21 @@ def test_upgrade_equal_level_needs_higher_score(store: AlertStore) -> None:
     assert store.upgrade_recent(_alert(t=12.0, score=0.8), 10.0, now=NOW) == aid
     rec = store.get(aid)
     assert rec is not None and rec.score == 0.8
+
+
+def test_purge_skips_empty_clip_path(store: AlertStore) -> None:
+    aid = store.add(_alert(), "", now=NOW - timedelta(days=8))
+    assert store.purge_older_than(7, now=NOW) == 1
+    assert store.get(aid) is None
+
+
+def test_purge_undeletable_clip_still_deletes_row(
+    store: AlertStore, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    blocker = tmp_path / "blocker.mp4"
+    blocker.mkdir()  # a directory at the clip path: unlink raises on every OS
+    aid = store.add(_alert(), str(blocker), now=NOW - timedelta(days=8))
+    with caplog.at_level("WARNING"):
+        assert store.purge_older_than(7, now=NOW) == 1
+    assert store.get(aid) is None
+    assert any("could not delete clip" in r.message for r in caplog.records)

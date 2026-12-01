@@ -1,6 +1,7 @@
 """SQLite persistence for alerts, with feedback and retention."""
 
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,8 @@ from types import TracebackType
 from typing import Literal, Self
 
 from securita.types import Alert, AlertLevel
+
+log = logging.getLogger(__name__)
 
 Feedback = Literal["true_positive", "false_positive"]
 _FEEDBACK_VALUES = ("true_positive", "false_positive")
@@ -67,6 +70,16 @@ def _utc(now: datetime | None) -> datetime:
     if now is None:
         return datetime.now(UTC)
     return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+
+
+def _delete_clip(clip_path: str | None) -> None:
+    """Best-effort delete of one clip file; empty paths are skipped, errors logged."""
+    if not clip_path:
+        return
+    try:
+        Path(clip_path).unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("could not delete clip %s: %s", clip_path, exc)
 
 
 class AlertStore:
@@ -173,7 +186,7 @@ class AlertStore:
             "SELECT id, clip_path FROM alerts WHERE t_wall < ?", (cutoff,)
         ).fetchall()
         for row in rows:
-            Path(row["clip_path"]).unlink(missing_ok=True)
+            _delete_clip(row["clip_path"])
         self._conn.executemany("DELETE FROM alerts WHERE id = ?", [(r["id"],) for r in rows])
         self._conn.commit()
         return len(rows)
