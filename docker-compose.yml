@@ -1,0 +1,26 @@
+# One-command demo: `docker compose up --build`
+# Requires data/demo.mp4 (see scripts/fetch_demo.py or supply your own consented footage).
+services:
+  pipeline:
+    build: .
+    command: ["run", "--config", "config/demo.yaml", "--camera", "demo"]
+    volumes:
+      - ./data:/app/data
+      - ./clips:/app/clips
+      - ./config:/app/config:ro
+      - models:/home/securita/.cache
+    restart: "no"
+
+  web:
+    build: .
+    command: ["web", "--config", "config/demo.yaml"]
+    ports:
+      # Localhost only: the panel has no authentication.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./clips:/app/clips
+      - ./config:/app/config:ro
+
+volumes:
+  models:

@@ -1,0 +1,38 @@
+# Config for the Docker demo (docker-compose.yml). Same zones as example.yaml, which are
+# placeholder rectangles: draw real ones for your footage with `securita zones`.
+
+cameras:
+  - id: demo
+    source: data/demo.mp4
+    zones:
+      - name: shelf-a
+        kind: shelf
+        polygon: [[100, 200], [500, 200], [500, 600], [100, 600]]
+      - name: checkout-1
+        kind: checkout
+        polygon: [[600, 300], [900, 300], [900, 600], [600, 600]]
+      - name: exit-main
+        kind: exit
+        polygon: [[1100, 0], [1280, 0], [1280, 720], [1100, 720]]
+
+rules: {}
+
+pose:
+  mode: balanced
+  device: cpu
+
+storage:
+  db_path: data/securita.db
+  clips_dir: clips
+  retention_days: 7
+  blur_faces: true
+
+web:
+  # 0.0.0.0 is required INSIDE the container so the published port is reachable. The
+  # docker-compose.yml port mapping ("127.0.0.1:8000:8000") restricts it to localhost on
+  # the host. The panel has no authentication: do not publish it on other interfaces.
+  host: 0.0.0.0
+  port: 8000
+
+telegram:
+  enabled: false

@@ -1,3 +1,175 @@
 # Securita
 
-Securita is an open-source Python app that watches store camera feeds and flags suspicious shoplifting behavior using pose estimation. This README is a placeholder and will be expanded as the project matures.
+Flags suspicious shoplifting behavior from store camera footage using pose estimation, and hands every flag to a human for review.
+
+Securita does not decide anything. It watches a camera, turns people into skeletons, applies a small set of transparent rules, and saves a short, face-blurred clip for a person to look at.
+
+## What it does / What it does not do
+
+**Does**
+
+- Reads a video file, webcam or RTSP stream (reconnects when RTSP drops) and estimates a 17-keypoint (COCO) skeleton per person.
+- Tracks people across frames and tests their hands, torso and feet against polygon zones you draw: shelf, checkout, exit.
+- Scores a short sequence of behaviors and raises an alert worded "suspicious behavior - review".
+- Saves a clip (5 s before and after, skeleton overlay, faces blurred by default), stores the alert in SQLite, and optionally sends a Telegram message.
+- Serves a local review panel where a reviewer plays the clip and marks it as a true or false positive.
+- Deletes alerts and clips after a retention period (7 days by default).
+- Measures itself: `securita eval` (event-level precision/recall on labeled clips) and `securita bench` (FPS).
+
+**Does not**
+
+- Recognize faces or identities. There is no face recognition and no cross-camera matching.
+- Detect theft. It detects a pattern (reach to a shelf, hand to torso, leaving without visiting the checkout) that innocent customers also produce.
+- Decide, accuse or act. Output is "suspicious behavior - review", never a verdict.
+- Detect or classify products, bags or carried items.
+- Ship any footage, labels or trained weights.
+
+## Demo
+
+`docs/demo.gif` is a placeholder: it will be recorded from clips staged with consenting actors (see [docs/labeling.md](docs/labeling.md)). No footage is committed to this repository.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S["Source<br/>file / webcam / RTSP"] --> P["Pose<br/>RTMPose via rtmlib + ONNX Runtime"]
+    P --> T["Tracker<br/>greedy IoU (PersonTracker)"]
+    T --> Z["Zones<br/>shelf / checkout / exit polygons"]
+    Z --> E["Event extractor<br/>per-track time series"]
+    E --> R["Rule engine<br/>score + cooldown"]
+    R --> A[Alert]
+    A --> C["Clip<br/>face-blurred, skeleton overlay"]
+    A --> D[(SQLite)]
+    A --> N["Telegram<br/>optional, async"]
+    D --> W["Web panel<br/>FastAPI"]
+    C --> W
+```
+
+- **Pose:** RTMPose through [rtmlib](https://github.com/Tau-J/rtmlib) and ONNX Runtime (Apache-2.0). Model weights download on first use. Modes: `lightweight`, `balanced`, `performance`; devices: `cpu`, `cuda`.
+- **Tracking:** an in-house greedy IoU tracker. `supervision` 0.32 no longer ships ByteTrack, so the tracker sits behind a `PersonTracker` interface and can be swapped.
+- **Events and rules:** all timing uses source timestamps in seconds, not frame counts. A keypoint counts as visible at score >= `kp_min_score` (0.3).
+  - Concealment: a wrist enters a shelf zone, then reaches the torso (shoulder-hip area) within 3.0 s and stays 0.5 s, or the wrist disappears there.
+  - Checkout visit: the person stays 3.0 s in a checkout zone.
+  - Exit: the person enters an exit zone.
+  - Loitering: more than 60 s in the same shelf zone.
+- **Scoring:** each component flag counts once: concealment +0.5, exit without checkout after concealment +0.5, loitering +0.2. Score >= 0.5 raises a `medium` alert and >= 0.9 upgrades it to `high`. There is a 10 s cooldown per track between new alerts. Exit-without-checkout only makes sense when shelf, checkout and exit are visible in the same camera.
+- **Clips:** written as H.264 (`avc1`) when your OpenCV build supports it, else `mp4v`, which browsers often cannot play (the panel then offers a download link).
+- **Telegram:** optional and asynchronous (bounded queue), so a slow network never stalls the pipeline. It sends the face-blurred alert frame.
+
+## Quickstart
+
+### With uv
+
+```bash
+uv sync
+cp config/example.yaml config/mystore.yaml     # edit the camera source and zones
+uv run securita zones --config config/mystore.yaml --camera demo   # draw zones (needs a GUI)
+uv run securita run   --config config/mystore.yaml --camera demo
+uv run securita web   --config config/mystore.yaml                 # http://127.0.0.1:8000
+```
+
+Commands:
+
+| Command | Purpose |
+|---|---|
+| `securita run --config C --camera ID [--show]` | Process one camera; prints a line per alert. Purges expired data first. |
+| `securita web --config C` | Serve the review panel on `web.host:web.port`. |
+| `securita zones --config C --camera ID [--save-frame]` | Zone editor on the camera's first frame; saves into the YAML. |
+| `securita purge --config C` | Delete alerts and clips older than `storage.retention_days`. |
+| `securita eval --labels DIR --config C [--camera ID]` | Evaluate on labeled videos, print a Markdown table. |
+| `securita bench --video V [--modes ..] [--devices ..] [--frames N]` | Measure pose + tracking FPS. |
+
+### With Docker
+
+The repository ships no video. Put footage you have the right to use at `data/demo.mp4`, or add a source whose license you have checked to `config/demo_sources.yaml` and run `uv run python scripts/fetch_demo.py` (https only; prints the license; verifies `sha256` if given).
+
+```bash
+docker compose up --build
+```
+
+This builds a CPU image and starts two services sharing `./data` and `./clips`: `pipeline` runs `securita run --config config/demo.yaml --camera demo` (faces blurred), and `web` serves the panel at <http://127.0.0.1:8000>. The port is published on localhost only. The first run downloads pose model weights into a Docker volume. The zones in `config/demo.yaml` are placeholders; for real footage draw your own with `securita zones` outside the container.
+
+## Configuration
+
+YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) and [config/demo.yaml](config/demo.yaml) (Docker).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cameras[].id` / `source` | - | Camera id and its file path, webcam index or RTSP URL |
+| `cameras[].zones[]` | `[]` | `name`, `kind` (`shelf`, `checkout`, `exit`), `polygon` (>= 3 `[x, y]` pixel points) |
+| `rules.kp_min_score` | 0.3 | Keypoint visibility threshold |
+| `rules.reach_to_torso_window_s` | 3.0 | Shelf-to-torso window |
+| `rules.torso_dwell_s` | 0.5 | Wrist dwell at the torso |
+| `rules.checkout_dwell_s` | 3.0 | Dwell that counts as a checkout visit |
+| `rules.loitering_s` | 60.0 | Loitering threshold |
+| `rules.track_ttl_s` | 5.0 | How long a lost track is kept |
+| `rules.score_concealment` / `score_exit_without_checkout` / `score_loitering` | 0.5 / 0.5 / 0.2 | Component scores |
+| `rules.alert_threshold` / `high_threshold` | 0.5 / 0.9 | `medium` / `high` levels |
+| `rules.cooldown_s` | 10.0 | Minimum seconds between new alerts per track |
+| `pose.mode` / `pose.device` | `balanced` / `cpu` | Model size; `cpu` or `cuda` |
+| `storage.db_path` / `clips_dir` | `data/securita.db` / `clips` | Where alerts and clips go |
+| `storage.retention_days` | 7 | Automatic deletion age |
+| `storage.clip_pre_s` / `clip_post_s` | 5.0 / 5.0 | Clip padding |
+| `storage.blur_faces` | `true` | Blur faces (from facial keypoints) in clips and snapshots |
+| `web.host` / `web.port` | `127.0.0.1` / 8000 | Panel bind address |
+| `telegram.enabled` | `false` | Enable notifications |
+| `telegram.bot_token` / `chat_id` | none | Or set `SECURITA_TELEGRAM_BOT_TOKEN` / `SECURITA_TELEGRAM_CHAT_ID` |
+
+**Zone editor.** `securita zones --config C --camera ID` opens the camera's first frame. Click to add polygon points, press Enter to close the polygon, then `s` (shelf), `c` (checkout) or `e` (exit) to set its kind. `u` undoes, `q` saves and quits, Esc quits without saving. The result is written back to the YAML; comments in that file are not preserved.
+
+## Evaluation
+
+**Method.** `securita eval` runs the full pipeline (no clips, no database) on each labeled video and compares alert times with the labeled `CONCEALMENT` intervals. Only new incidents count; upgrades of an existing alert do not. A prediction matches a truth interval when it falls within the interval +/- 2 s, and each truth and prediction matches at most once. Precision or recall is 1.0 when its denominator is 0. The table also reports false alarms per hour (FA/h). Label format and staging guidance: [docs/labeling.md](docs/labeling.md).
+
+**Results.** Not measured yet: no labeled footage exists in this repository.
+
+| video | duration_s | truths | preds | TP | FP | FN | precision | recall | FA/h |
+|---|---|---|---|---|---|---|---|---|---|
+| TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+
+**Speed.** Pose estimation plus tracking, measured by `securita bench`.
+
+| mode | device | frames | mean_fps |
+|---|---|---|---|
+| lightweight | cpu | TBD | TBD |
+| balanced | cpu | TBD | TBD |
+
+**Reproduce.**
+
+```bash
+uv run securita eval  --labels path/to/labels --config config/mystore.yaml
+uv run securita bench --video path/to/clip.mp4 --modes lightweight,balanced --devices cpu
+```
+
+## Limitations & ethical use
+
+- **False alarms are expected.** A customer who pockets an item and pays at the checkout produces the same concealment pattern. Other causes: adjusting clothes, using a phone, putting an item in a bag or basket, returning an item, occlusion by shelves or other people, poor camera angles, night/IR footage, tracker identity switches. Exit-without-checkout depends on shelf, checkout and exit being visible in one camera.
+- **Human review only.** An alert means "look at this clip". Never treat it as evidence, and never confront, detain or accuse anyone because of an alert. Do not wire it to any automatic action.
+- **No face recognition, no identity matching.** Faces are blurred in saved clips and Telegram frames by default; blurring relies on facial keypoints being detected and can miss a face.
+- **Rules, not a learned model.** Thresholds are untuned defaults until you evaluate on your own labeled footage.
+- **Legal duties are yours.** In Turkey, KVKK requires a privacy notice (aydinlatma) for people being recorded; in the EU, GDPR applies similarly (lawful basis, transparency, data minimization, and a data protection impact assessment where required). Get the store owner's written consent, post visible signage, keep footage local, set the shortest retention that works (default 7 days, enforced by `securita run` and `securita purge`), and never commit footage, clips or databases (`data/`, `clips/` and `*.db` are git-ignored). This is not legal advice.
+- **The web panel has no authentication and no CSRF protection.** It is safe only on the default `127.0.0.1`. Do not bind it to other interfaces or expose it on a network without your own authenticated reverse proxy in front. The Docker setup publishes it on `127.0.0.1` only.
+- **Telegram sends images off the machine** (face-blurred frame). Leave it disabled unless the store owner agreed.
+
+## Roadmap
+
+- Learned action model: a skeleton-sequence classifier (ST-GCN style) compared with the rule engine on the same labeled clips.
+- Rust engine: port the live pipeline to Rust with the same ONNX models and compare speed with the Python version.
+- Cross-camera tracking.
+
+## Development
+
+```bash
+uv sync
+uv run ruff check . && uv run pyright && uv run pytest -q
+```
+
+CI (`.github/workflows/ci.yml`) runs the same three commands. Tests that need model weights are skipped by default; they download ONNX weights when enabled:
+
+```bash
+SECURITA_RUN_MODEL_TESTS=1 SECURITA_TEST_IMAGE=path/to/photo_with_a_person.jpg uv run pytest -q
+```
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

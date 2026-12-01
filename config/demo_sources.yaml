@@ -1,0 +1,10 @@
+# Sources for scripts/fetch_demo.py. Ships EMPTY on purpose: add a video whose license you
+# have checked (and that allows this use). Each entry:
+#
+#   - name: short-label
+#     url: https://example.org/path/video.mp4   # https only
+#     license: "e.g. CC-BY-4.0, https://..."    # printed on download
+#     sha256: "<hex digest>"                    # optional; verified if present
+#
+# The first entry is downloaded to data/demo.mp4 (or pick one with --name).
+[]
