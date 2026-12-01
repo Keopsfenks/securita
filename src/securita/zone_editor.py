@@ -4,6 +4,7 @@ import os
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -15,14 +16,25 @@ from securita.zones import ZoneMap
 
 Point = tuple[float, float]
 
-KIND_KEYS: dict[int, ZoneKind] = {ord("s"): "shelf", ord("c"): "checkout", ord("e"): "exit"}
+KIND_KEYS: dict[int, ZoneKind] = {
+    ord("s"): "shelf",
+    ord("S"): "shelf",
+    ord("c"): "checkout",
+    ord("C"): "checkout",
+    ord("e"): "exit",
+    ord("E"): "exit",
+}
 ENTER_KEYS = (13, 10)
 ESC_KEY = 27
 MIN_POINTS = 3
+KIND_PROMPT = "press s (shelf), c (checkout) or e (exit)"
 HELP_LINES = (
-    "Click: add point   Enter: close polygon, then s=shelf c=checkout e=exit",
+    "Click: add point   s/c/e: close polygon as shelf/checkout/exit",
     "u: undo   q: save and quit   Esc: quit without saving",
+    "Keys go to this window: click it first if nothing happens",
 )
+
+Action = Literal["continue", "save", "cancel"]
 
 
 def apply_zones(config_path: str | Path, camera_id: str, zones: list[ZoneConfig]) -> None:
@@ -124,6 +136,33 @@ class ZoneEditorState:
         return zone
 
 
+def handle_key(state: ZoneEditorState, key: int) -> tuple[Action, str]:
+    """Apply one key press (``-1`` = none) to ``state``; return the action and a status line.
+
+    s/c/e (either case) close the current polygon directly; Enter is optional and only
+    shows the kind prompt. Case-insensitive so Caps Lock doesn't silently swallow keys.
+    """
+    if key == ESC_KEY:
+        return "cancel", ""
+    if key in (ord("q"), ord("Q")):
+        return "save", ""
+    if key in KIND_KEYS:
+        if len(state.points) < MIN_POINTS:
+            return "continue", f"need at least {MIN_POINTS} points to close a polygon"
+        zone = state.close_polygon(KIND_KEYS[key])
+        return "continue", f"added {zone.name}"
+    if key in ENTER_KEYS:
+        if not state.request_close():
+            return "continue", f"need at least {MIN_POINTS} points to close a polygon"
+        return "continue", KIND_PROMPT
+    if key in (ord("u"), ord("U")):
+        state.undo()
+        return "continue", ""
+    if state.awaiting_kind:
+        return "continue", KIND_PROMPT
+    return "continue", ""
+
+
 def _render(frame: np.ndarray, state: ZoneEditorState, status: str) -> np.ndarray:
     out = draw_zones(frame, ZoneMap(state.zones))
     pts = [(int(round(x)), int(round(y))) for x, y in state.points]
@@ -168,6 +207,7 @@ def run_zone_editor(
     """
     state = ZoneEditorState(zones)
     status = ""
+    status_until = 0
     cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
@@ -175,31 +215,27 @@ def run_zone_editor(
             state.add_point((x, y))
 
     cv2.setMouseCallback(window, on_mouse)
+    tick = 0
     try:
         while True:
             cv2.imshow(window, _render(frame, state, status))
-            key = cv2.waitKey(30) & 0xFF
+            raw = cv2.waitKey(30)
+            key = -1 if raw == -1 else raw & 0xFF
             if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 return None
-            status = ""
-            if key == ESC_KEY:
+            tick += 1
+            action, new_status = handle_key(state, key)
+            if action == "cancel":
                 return None
-            if state.awaiting_kind:
-                if key in KIND_KEYS:
-                    zone = state.close_polygon(KIND_KEYS[key])
-                    status = f"added {zone.name}"
-                    continue
-                status = "press s (shelf), c (checkout) or e (exit)"
-                continue
-            if key in ENTER_KEYS:
-                if not state.request_close():
-                    status = f"need at least {MIN_POINTS} points to close a polygon"
-            elif key == ord("u"):
-                state.undo()
-            elif key == ord("q"):
+            if action == "save":
                 return state.zones
+            if new_status:
+                status, status_until = new_status, tick + 60  # keep it ~2 s
+            elif tick > status_until:
+                status = ""
     finally:
-        cv2.destroyWindow(window)
+        cv2.destroyAllWindows()
+        cv2.waitKey(1)
 
 
 def write_reference_frame(image: np.ndarray, path: str | Path) -> None:

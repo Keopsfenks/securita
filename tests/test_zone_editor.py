@@ -5,7 +5,7 @@ import yaml
 from pydantic import ValidationError
 
 from securita.config import ZoneConfig, load_config
-from securita.zone_editor import ZoneEditorState, apply_zones
+from securita.zone_editor import ZoneEditorState, apply_zones, handle_key
 
 SQUARE = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
 
@@ -185,3 +185,51 @@ def test_apply_zones_failed_write_keeps_original(
         apply_zones(path, "cam1", [])
     assert path.read_text(encoding="utf-8") == CONFIG_TEXT
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cfg.yaml"]
+
+
+def _three_points() -> ZoneEditorState:
+    state = ZoneEditorState()
+    for pt in [(0, 0), (10, 0), (10, 10)]:
+        state.add_point(pt)
+    return state
+
+
+@pytest.mark.parametrize("key", [ord("s"), ord("S")])
+def test_kind_key_closes_polygon_without_enter(key: int) -> None:
+    state = _three_points()
+    action, _status = handle_key(state, key)
+    assert action == "continue"
+    assert [z.name for z in state.zones] == ["shelf_1"]
+    assert state.points == []
+
+
+@pytest.mark.parametrize(("key", "kind"), [(ord("c"), "checkout"), (ord("E"), "exit")])
+def test_kind_key_after_enter(key: int, kind: str) -> None:
+    state = _three_points()
+    handle_key(state, 13)
+    assert state.awaiting_kind
+    handle_key(state, key)
+    assert [z.kind for z in state.zones] == [kind]
+
+
+def test_kind_key_with_too_few_points_explains() -> None:
+    state = ZoneEditorState()
+    state.add_point((0, 0))
+    action, status = handle_key(state, ord("s"))
+    assert action == "continue"
+    assert state.zones == []
+    assert "3 points" in status
+
+
+def test_save_and_cancel_keys() -> None:
+    state = _three_points()
+    assert handle_key(state, ord("Q"))[0] == "save"
+    assert handle_key(state, 27)[0] == "cancel"
+
+
+def test_no_key_keeps_awaiting_prompt() -> None:
+    state = _three_points()
+    handle_key(state, 13)
+    _action, status = handle_key(state, -1)
+    assert state.awaiting_kind
+    assert "s (shelf)" in status

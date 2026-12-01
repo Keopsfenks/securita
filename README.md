@@ -121,7 +121,7 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 | `telegram.enabled` | `false` | Enable notifications |
 | `telegram.bot_token` / `chat_id` | none | Or set `SECURITA_TELEGRAM_BOT_TOKEN` / `SECURITA_TELEGRAM_CHAT_ID` |
 
-**Zone editor.** `securita zones --config C --camera ID` opens the camera's first frame. Click to add polygon points, press Enter to close the polygon, then `s` (shelf), `c` (checkout) or `e` (exit) to set its kind. `u` undoes, `q` saves and quits, Esc quits without saving. The result is written back to the YAML; comments in that file are not preserved.
+**Zone editor.** `securita zones --config C --camera ID` opens the camera's first frame. Click to add polygon points (at least 3), then press `s` (shelf), `c` (checkout) or `e` (exit) to close the polygon as that kind (Enter first is optional; keys are case-insensitive and go to the editor window, so click it if nothing happens). `u` undoes, `q` saves and quits, Esc quits without saving. The result is written back to the YAML; comments in that file are not preserved.
 
 ## Evaluation
 
