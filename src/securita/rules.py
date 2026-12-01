@@ -2,8 +2,17 @@
 
 The score is a sum of component flags (each counts at most once per track), not a
 running accumulator. Pure logic, no I/O.
+
+An episode runs from a CONCEALMENT until a counted EXIT or a CHECKOUT_VISIT; a
+CONCEALMENT after that starts a fresh episode. Any emitted alert, including a HIGH
+upgrade, restarts the per-track cooldown. The cooldown is exclusive: an alert is
+allowed at exactly ``cooldown_s`` after the previous one.
+
+Track state lives while the track is live: the pipeline calls ``expire(t, live_ids)``
+every frame, which refreshes live tracks and drops those unseen for ``track_ttl_s``.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from securita.config import RuleConfig
@@ -56,8 +65,6 @@ class RuleEngine:
         if event.type == EventType.SHELF_REACH:
             return None
         state = self._tracks.get(event.track_id)
-        if state is not None and event.t - state.last_seen > self.rules.track_ttl_s:
-            state = None
         if state is None:
             state = _TrackState(last_seen=event.t)
         self._tracks[event.track_id] = state
@@ -74,6 +81,9 @@ class RuleEngine:
             return None
 
         if event.type == EventType.CONCEALMENT:
+            if state.concealed and (state.exit_flag or state.checkout_since_concealment):
+                state.exit_flag = False
+                state.reasons = [EventType.LOITERING] if state.loitering else []
             state.concealed = True
             state.checkout_since_concealment = False
             state.add_reason(EventType.CONCEALMENT)
@@ -103,7 +113,10 @@ class RuleEngine:
                 return self._alert(state, event, score, AlertLevel.HIGH)
         return None
 
-    def expire(self, t: float) -> None:
+    def expire(self, t: float, live_track_ids: Collection[int]) -> None:
         ttl = self.rules.track_ttl_s
-        for tid in [k for k, s in self._tracks.items() if t - s.last_seen > ttl]:
-            del self._tracks[tid]
+        for tid, st in list(self._tracks.items()):
+            if tid in live_track_ids:
+                st.last_seen = t
+            elif t - st.last_seen > ttl:
+                del self._tracks[tid]

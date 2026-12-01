@@ -110,20 +110,54 @@ def test_tracks_independent() -> None:
 def test_track_state_expires() -> None:
     e = make()
     run(e, [ev(0, L)])
-    e.expire(100.0)
+    e.expire(100.0, [])
     alerts = run(e, [ev(100.0, C)])
     assert alerts[0].score == 0.5
     assert alerts[0].reasons == (C,)
 
 
-def test_expire_keeps_recent_state() -> None:
+def test_live_track_state_survives_long_browsing() -> None:
     e = make()
-    run(e, [ev(0, L)])
-    e.expire(3.0)
-    assert run(e, [ev(3.5, C)])[0].score == 0.7
+    run(e, [ev(0, C)])
+    for t in range(1, 20):
+        e.expire(float(t), [1])
+    alerts = run(e, [ev(20, X)])
+    assert [a.level for a in alerts] == [AlertLevel.HIGH]
 
 
-def test_stale_state_dropped_lazily_on_process() -> None:
+def test_absent_track_dropped() -> None:
+    e = make()
+    run(e, [ev(0, C)])
+    e.expire(6.0, [])
+    assert run(e, [ev(7, X)]) == []
+
+
+def test_brief_absence_keeps_state() -> None:
     e = make()
     run(e, [ev(0, L)])
-    assert run(e, [ev(50, C)])[0].score == 0.5
+    e.expire(2.0, [])
+    e.expire(3.0, [1])
+    e.expire(7.0, [1])
+    assert run(e, [ev(8, C)])[0].score == 0.7
+
+
+def test_second_episode_after_exit() -> None:
+    alerts = run(make(), [ev(0, C), ev(1, X), ev(11, C), ev(12, X)])
+    assert [(a.level, a.score, a.reasons) for a in alerts] == [
+        (AlertLevel.MEDIUM, 0.5, (C,)),
+        (AlertLevel.HIGH, 1.0, (C, X)),
+        (AlertLevel.MEDIUM, 0.5, (C,)),
+        (AlertLevel.HIGH, 1.0, (C, X)),
+    ]
+
+
+def test_second_episode_after_checkout() -> None:
+    alerts = run(make(), [ev(0, C), ev(1, K), ev(11, C), ev(12, X)])
+    assert [a.level for a in alerts] == [AlertLevel.MEDIUM, AlertLevel.MEDIUM, AlertLevel.HIGH]
+    assert alerts[1].score == 0.5
+    assert alerts[1].reasons == (C,)
+
+
+def test_cooldown_boundary_inclusive_at_exact_cooldown() -> None:
+    assert len(run(make(), [ev(0, C), ev(10.0, C)])) == 2
+    assert len(run(make(), [ev(0, C), ev(9.99, C)])) == 1
