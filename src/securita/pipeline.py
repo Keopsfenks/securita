@@ -24,6 +24,9 @@ log = logging.getLogger(__name__)
 
 TRACKER_FRAME_RATE = 15
 
+# (alert, clip path or None, is_upgrade of an earlier incident)
+AlertCallback = Callable[[Alert, Path | None, bool], None]
+
 
 class Pipeline:
     def __init__(
@@ -33,6 +36,7 @@ class Pipeline:
         *,
         estimator: PoseEstimator | None = None,
         notifier: Notifier | None = None,
+        dry_run: bool = False,
     ) -> None:
         camera = next((c for c in config.cameras if c.id == camera_id), None)
         if camera is None:
@@ -41,11 +45,13 @@ class Pipeline:
         self.camera = camera
         self.notifier = notifier
         self._estimator = estimator
+        self.dry_run = dry_run
+        self.last_t = 0.0  # source time of the last processed frame (the video's duration)
 
     def run(
         self,
         show: bool = False,
-        on_alert: Callable[[Alert, Path | None], None] | None = None,
+        on_alert: AlertCallback | None = None,
     ) -> None:
         config, camera = self.config, self.camera
         storage = config.storage
@@ -64,13 +70,18 @@ class Pipeline:
         store: AlertStore | None = None
         recorder: ClipRecorder | None = None
         last_alert_t: dict[int, float] = {}
+        last_new_t: dict[int, float] = {}  # dry run: t of the last new incident per track
+        self.last_t = 0.0
         try:
-            store = AlertStore(Path(storage.db_path))
+            if not self.dry_run:
+                store = AlertStore(Path(storage.db_path))
             source = open_source(camera.source)
-            recorder = ClipRecorder(
-                Path(storage.clips_dir), pre_s, post_s, lambda: self._fps(source)
-            )
+            if not self.dry_run:
+                recorder = ClipRecorder(
+                    Path(storage.clips_dir), pre_s, post_s, lambda: self._fps(source)
+                )
             for frame in source:
+                self.last_t = frame.t
                 poses = estimator.estimate(frame.image)
                 people = tracker.update(poses, frame.t)
                 alerts: list[Alert] = []
@@ -89,14 +100,18 @@ class Pipeline:
                 highlight |= {a.track_id for a in alerts}
                 annotated = draw_skeleton(annotated, people, frozenset(highlight))
 
-                try:
-                    recorder.on_frame(frame, annotated)
-                except (RuntimeError, OSError):
-                    log.exception("clip write failed")
+                if recorder is not None:
+                    try:
+                        recorder.on_frame(frame, annotated)
+                    except (RuntimeError, OSError):
+                        log.exception("clip write failed")
 
                 for alert in alerts:
                     last_alert_t[alert.track_id] = alert.t
-                    self._handle_alert(alert, store, recorder, pre_s + post_s, on_alert)
+                    if store is not None and recorder is not None:
+                        self._handle_alert(alert, store, recorder, pre_s + post_s, on_alert)
+                    else:
+                        self._handle_alert_dry(alert, pre_s + post_s, last_new_t, on_alert)
 
                 if show:
                     cv2.imshow(f"securita - {camera.id}", annotated)
@@ -126,7 +141,7 @@ class Pipeline:
         store: AlertStore,
         recorder: ClipRecorder,
         window_s: float,
-        on_alert: Callable[[Alert, Path | None], None] | None,
+        on_alert: AlertCallback | None,
     ) -> None:
         existing_id = store.upgrade_recent(alert, window_s)
         clip_path: Path | None
@@ -145,7 +160,7 @@ class Pipeline:
                 log.exception("could not store alert")
         if on_alert is not None:
             try:
-                on_alert(alert, clip_path)
+                on_alert(alert, clip_path, existing_id is not None)
             except Exception:
                 log.exception("on_alert callback failed")
         if self.notifier is not None:
@@ -153,3 +168,21 @@ class Pipeline:
                 self.notifier.send(alert, clip_path)
             except Exception:
                 log.exception("notifier failed")
+
+    def _handle_alert_dry(
+        self,
+        alert: Alert,
+        window_s: float,
+        last_new_t: dict[int, float],
+        on_alert: AlertCallback | None,
+    ) -> None:
+        """Dry run: no store, so emulate upgrade de-duplication in memory."""
+        previous = last_new_t.get(alert.track_id)
+        is_upgrade = previous is not None and 0 <= alert.t - previous <= window_s
+        if not is_upgrade:
+            last_new_t[alert.track_id] = alert.t
+        if on_alert is not None:
+            try:
+                on_alert(alert, None, is_upgrade)
+            except Exception:
+                log.exception("on_alert callback failed")

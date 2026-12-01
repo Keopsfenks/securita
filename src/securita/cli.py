@@ -9,6 +9,8 @@ import yaml
 from pydantic import ValidationError
 
 from securita.config import AppConfig, load_config
+from securita.eval.bench import BenchResult, format_bench_table, measure_fps
+from securita.eval.metrics import VideoResult, format_eval_table, load_labels, match_events
 from securita.pipeline import Pipeline
 from securita.pose import PoseEstimator, RtmlibPoseEstimator
 from securita.sources import open_source
@@ -45,6 +47,11 @@ def format_alert(alert: Alert, clip_path: Path | None) -> str:
         f"{alert.level.value.upper()} {alert.score:.2f} "
         f"suspicious behavior — review ({reasons}) -> {clip}"
     )
+
+
+def _print_alert(alert: Alert, clip_path: Path | None, is_upgrade: bool) -> None:
+    line = format_alert(alert, clip_path)
+    typer.echo(f"  ↑ upgrade {line}" if is_upgrade else line)
 
 
 def _fail(message: str) -> NoReturn:
@@ -90,7 +97,7 @@ def run(
     _purge(cfg)
     try:
         pipeline = Pipeline(cfg, camera, estimator=_make_estimator(cfg))
-        pipeline.run(show=show, on_alert=lambda a, p: typer.echo(format_alert(a, p)))
+        pipeline.run(show=show, on_alert=_print_alert)
     except (OSError, RuntimeError) as exc:  # missing/unopenable source, model load failure
         _fail(f"error: {exc}")
 
@@ -136,3 +143,88 @@ def zones(
     except (OSError, ValidationError) as exc:
         _fail(f"error: cannot save zones to {config}: {exc}")
     typer.echo(f"saved {len(result)} zone(s) for camera {camera!r} to {config}")
+
+
+def _bench_estimator(mode: str, device: str) -> PoseEstimator:
+    return RtmlibPoseEstimator(mode, device)
+
+
+_MODES = ("lightweight", "balanced", "performance")
+_DEVICES = ("cpu", "cuda")
+
+
+@app.command(name="eval")
+def eval_(
+    labels: Annotated[Path, typer.Option("--labels", help="Directory of label *.json files.")],
+    config: ConfigOpt,
+    camera: Annotated[
+        str | None, typer.Option("--camera", help="Camera id whose zones to use (default: first).")
+    ] = None,
+) -> None:
+    """Run the pipeline (no clips, no DB) on labeled videos and print a Markdown table."""
+    cfg = _load(config)
+    if not cfg.cameras:
+        _fail(f"error: no cameras configured in {config}")
+    cam_id = camera if camera is not None else cfg.cameras[0].id
+    if cam_id not in {c.id for c in cfg.cameras}:
+        known = ", ".join(c.id for c in cfg.cameras)
+        _fail(f"Unknown camera id {cam_id!r} (configured: {known})")
+    try:
+        videos = load_labels(labels)
+    except (OSError, ValueError) as exc:
+        _fail(f"error: {exc}")
+    results: list[VideoResult] = []
+    for item in videos:
+        run_cfg = cfg.model_copy(deep=True)
+        for cam in run_cfg.cameras:
+            if cam.id == cam_id:
+                cam.source = str(item.video)
+        preds: list[float] = []
+
+        def collect(
+            alert: Alert, clip: Path | None, is_upgrade: bool, sink: list[float] = preds
+        ) -> None:
+            if not is_upgrade:
+                sink.append(alert.t)
+
+        pipeline = Pipeline(run_cfg, cam_id, estimator=_make_estimator(run_cfg), dry_run=True)
+        try:
+            pipeline.run(on_alert=collect)
+        except (OSError, RuntimeError) as exc:
+            _fail(f"error: {item.video}: {exc}")
+        truths = item.truths
+        match = match_events(preds, truths)
+        results.append(
+            VideoResult(item.video.name, pipeline.last_t, len(truths), len(preds), match)
+        )
+    typer.echo(format_eval_table(results))
+
+
+@app.command()
+def bench(
+    video: Annotated[Path, typer.Option("--video", help="Video file to benchmark on.")],
+    modes: Annotated[
+        str, typer.Option("--modes", help="Comma-separated pose modes.")
+    ] = "lightweight,balanced",
+    devices: Annotated[str, typer.Option("--devices", help="Comma-separated devices.")] = "cpu",
+    frames: Annotated[int, typer.Option("--frames", min=1, help="Frames to time.")] = 200,
+) -> None:
+    """Measure pose estimation + tracking FPS and print a Markdown table."""
+    mode_list = [m.strip() for m in modes.split(",") if m.strip()]
+    device_list = [d.strip() for d in devices.split(",") if d.strip()]
+    for m in mode_list:
+        if m not in _MODES:
+            _fail(f"error: unknown mode {m!r} (choose from {', '.join(_MODES)})")
+    for d in device_list:
+        if d not in _DEVICES:
+            _fail(f"error: unknown device {d!r} (choose from {', '.join(_DEVICES)})")
+    if not mode_list or not device_list:
+        _fail("error: --modes and --devices must not be empty")
+    results: list[BenchResult] = []
+    try:
+        for m in mode_list:
+            for d in device_list:
+                results.append(measure_fps(_bench_estimator, str(video), m, d, frames=frames))
+    except (OSError, RuntimeError) as exc:
+        _fail(f"error: {exc}")
+    typer.echo(format_bench_table(results))

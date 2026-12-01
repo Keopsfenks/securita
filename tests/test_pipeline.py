@@ -98,7 +98,7 @@ def test_pipeline_end_to_end_with_fake_pose(config_path: Path) -> None:
     config = load_config(config_path)
     seen: list[tuple[Alert, Path | None]] = []
     Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run(
-        on_alert=lambda a, p: seen.append((a, p))
+        on_alert=lambda a, p, up: seen.append((a, p))
     )
     with AlertStore(Path(config.storage.db_path)) as store:
         rows = store.list()
@@ -228,7 +228,7 @@ def test_upgrade_within_window_makes_no_second_clip(config_path: Path) -> None:
     config = load_config(config_path)
     pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0))
     seen: list[tuple[Alert, Path | None]] = []
-    pipeline.run(on_alert=lambda a, p: seen.append((a, p)))
+    pipeline.run(on_alert=lambda a, p, up: seen.append((a, p)))
     first_alert = seen[0][0]
     from dataclasses import replace
 
@@ -239,7 +239,7 @@ def test_upgrade_within_window_makes_no_second_clip(config_path: Path) -> None:
     store = AlertStore(Path(config.storage.db_path))
     recorder = ClipRecorder(Path(config.storage.clips_dir), 5.0, 5.0, lambda: 10.0)
     got: list[Path | None] = []
-    pipeline._handle_alert(upgraded, store, recorder, 10.0, lambda a, p: got.append(p))
+    pipeline._handle_alert(upgraded, store, recorder, 10.0, lambda a, p, up: got.append(p))
     rows = store.list()
     store.close()
     assert len(rows) == 1 and rows[0].level.value == "high"
@@ -250,7 +250,7 @@ def test_upgrade_within_window_makes_no_second_clip(config_path: Path) -> None:
 def test_on_alert_exception_does_not_stop_pipeline(config_path: Path) -> None:
     config = load_config(config_path)
 
-    def boom(alert: Alert, path: Path | None) -> None:
+    def boom(alert: Alert, path: Path | None, is_upgrade: bool) -> None:
         raise RuntimeError("callback")
 
     Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run(on_alert=boom)
@@ -283,3 +283,35 @@ def test_clip_faces_blurred_from_first_frame(tmp_path: Path) -> None:
     face_clip = first[160:235, 600:680].astype(float)
     assert face_ref.std() > 50
     assert face_clip.std() < face_ref.std() / 4
+
+
+def test_dry_run_writes_nothing_and_reports_alerts(config_path: Path, tmp_path: Path) -> None:
+    config = load_config(config_path)
+    seen: list[tuple[Alert, Path | None, bool]] = []
+    pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), dry_run=True)
+    before = set(tmp_path.rglob("*"))
+    pipeline.run(on_alert=lambda a, p, up: seen.append((a, p, up)))
+    assert set(tmp_path.rglob("*")) == before
+    assert not Path(config.storage.db_path).parent.exists()
+    assert not Path(config.storage.clips_dir).exists()
+    assert len(seen) == 1 and seen[0][1] is None and seen[0][2] is False
+    assert pipeline.last_t == pytest.approx(9.9, abs=0.05)
+
+
+def test_dry_run_upgrade_within_window_flagged(config_path: Path) -> None:
+    from dataclasses import replace
+
+    from securita.types import AlertLevel
+
+    config = load_config(config_path)
+    pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), dry_run=True)
+    seen: list[tuple[Alert, bool]] = []
+    pipeline.run(on_alert=lambda a, p, up: seen.append((a, up)))
+    first = seen[0][0]
+    state: dict[int, float] = {first.track_id: first.t}
+    got: list[bool] = []
+    soon = replace(first, level=AlertLevel.HIGH, score=1.0, t=first.t + 1)
+    later = replace(first, t=first.t + 11)
+    for a in (soon, later):
+        pipeline._handle_alert_dry(a, 10.0, state, lambda a, p, up: got.append(up))
+    assert got == [True, False]
