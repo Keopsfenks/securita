@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from securita.config import AppConfig, load_config
 from securita.eval.bench import BenchResult, format_bench_table, measure_fps
 from securita.eval.metrics import VideoResult, format_eval_table, load_labels, match_events
+from securita.notify import build_notifier
 from securita.pipeline import Pipeline
 from securita.pose import PoseEstimator, RtmlibPoseEstimator
 from securita.sources import open_source
@@ -99,7 +100,9 @@ def run(
     _utf8_stdout()
     _purge(cfg)
     try:
-        pipeline = Pipeline(cfg, camera, estimator=_make_estimator(cfg))
+        pipeline = Pipeline(
+            cfg, camera, estimator=_make_estimator(cfg), notifier=build_notifier(cfg)
+        )
         pipeline.run(show=show, on_alert=_print_alert)
     except (OSError, RuntimeError) as exc:  # missing/unopenable source, model load failure
         _fail(f"error: {exc}")
