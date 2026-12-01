@@ -1,0 +1,150 @@
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from securita.config import ZoneConfig, load_config
+from securita.zone_editor import ZoneEditorState, apply_zones
+
+SQUARE = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+
+CONFIG_TEXT = """\
+cameras:
+  - id: cam1
+    source: data/cam1.mp4
+    zones:
+      - name: shelf-a
+        kind: shelf
+        polygon: [[0, 0], [10, 0], [10, 10]]
+  - id: cam2
+    source: data/cam2.mp4
+    zones:
+      - name: exit-1
+        kind: exit
+        polygon: [[1, 1], [5, 1], [5, 5]]
+rules:
+  kp_min_score: 0.4
+"""
+
+
+def _write_config(tmp_path: Path) -> Path:
+    path = tmp_path / "cfg.yaml"
+    path.write_text(CONFIG_TEXT, encoding="utf-8")
+    return path
+
+
+def test_apply_zones_replaces_only_target_camera(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    before = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    apply_zones(path, "cam1", [ZoneConfig(name="checkout_1", kind="checkout", polygon=SQUARE)])
+
+    after = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(after) == set(before)
+    assert after["rules"] == before["rules"]
+    assert after["cameras"][1] == before["cameras"][1]
+    assert after["cameras"][0]["id"] == "cam1"
+    assert after["cameras"][0]["source"] == "data/cam1.mp4"
+    assert after["cameras"][0]["zones"] == [
+        {
+            "name": "checkout_1",
+            "kind": "checkout",
+            "polygon": [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+        }
+    ]
+    cfg = load_config(path)
+    assert [z.name for z in cfg.cameras[0].zones] == ["checkout_1"]
+
+
+def test_apply_zones_unknown_camera_raises_key_error(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    before = path.read_bytes()
+    with pytest.raises(KeyError):
+        apply_zones(path, "nope", [])
+    assert path.read_bytes() == before
+
+
+def test_apply_zones_invalid_polygon_leaves_file_unchanged(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    before = path.read_bytes()
+    # model_construct skips validation, so the bad polygon reaches apply_zones.
+    bad = ZoneConfig.model_construct(name="shelf_1", kind="shelf", polygon=[(0.0, 0.0), (1.0, 1.0)])
+    with pytest.raises(ValidationError):
+        apply_zones(path, "cam1", [bad])
+    assert path.read_bytes() == before
+
+
+def test_state_auto_names_per_kind() -> None:
+    state = ZoneEditorState()
+    for pt in SQUARE[:3]:
+        state.add_point(pt)
+    assert state.close_polygon("shelf").name == "shelf_1"
+    for pt in SQUARE[:3]:
+        state.add_point(pt)
+    assert state.close_polygon("checkout").name == "checkout_1"
+    for pt in SQUARE[:3]:
+        state.add_point(pt)
+    assert state.close_polygon("shelf").name == "shelf_2"
+    assert [z.name for z in state.zones] == ["shelf_1", "checkout_1", "shelf_2"]
+    assert state.points == []
+
+
+def test_state_names_continue_from_existing_zones() -> None:
+    existing = [ZoneConfig(name="shelf_1", kind="shelf", polygon=SQUARE)]
+    state = ZoneEditorState(existing)
+    for pt in SQUARE[:3]:
+        state.add_point(pt)
+    assert state.close_polygon("shelf").name == "shelf_2"
+
+
+def test_state_refuses_to_close_with_fewer_than_three_points() -> None:
+    state = ZoneEditorState()
+    state.add_point((0.0, 0.0))
+    state.add_point((5.0, 5.0))
+    with pytest.raises(ValueError):
+        state.close_polygon("exit")
+    assert state.zones == []
+    assert len(state.points) == 2
+
+
+def test_undo_removes_last_point_then_last_zone() -> None:
+    state = ZoneEditorState()
+    for pt in SQUARE[:3]:
+        state.add_point(pt)
+    state.close_polygon("exit")
+    state.add_point((1.0, 1.0))
+    state.add_point((2.0, 2.0))
+
+    state.undo()
+    assert state.points == [(1.0, 1.0)]
+    assert [z.name for z in state.zones] == ["exit_1"]
+
+    state.undo()
+    assert state.points == []
+    assert [z.name for z in state.zones] == ["exit_1"]
+
+    state.undo()
+    assert state.zones == []
+
+
+def test_undo_on_empty_state_is_noop() -> None:
+    state = ZoneEditorState()
+    state.undo()
+    assert state.points == []
+    assert state.zones == []
+
+
+def test_request_close_needs_three_points_and_is_cleared_by_new_point() -> None:
+    state = ZoneEditorState()
+    state.add_point((0.0, 0.0))
+    assert state.request_close() is False
+    assert state.awaiting_kind is False
+
+    for pt in SQUARE[1:3]:
+        state.add_point(pt)
+    assert state.request_close() is True
+    assert state.awaiting_kind is True
+
+    state.add_point((9.0, 9.0))
+    assert state.awaiting_kind is False

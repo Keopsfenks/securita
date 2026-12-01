@@ -11,8 +11,10 @@ from pydantic import ValidationError
 from securita.config import AppConfig, load_config
 from securita.pipeline import Pipeline
 from securita.pose import PoseEstimator, RtmlibPoseEstimator
+from securita.sources import open_source
 from securita.store import AlertStore
 from securita.types import Alert
+from securita.zone_editor import apply_zones, run_zone_editor, write_reference_frame
 
 app = typer.Typer(
     help="Securita: flags suspicious behavior from store cameras.", no_args_is_help=True
@@ -97,3 +99,40 @@ def run(
 def purge(config: ConfigOpt) -> None:
     """Delete alerts (and clips) older than storage.retention_days."""
     typer.echo(str(_purge(_load(config))))
+
+
+@app.command()
+def zones(
+    config: ConfigOpt,
+    camera: Annotated[str, typer.Option("--camera", help="Camera id from the config.")],
+    save_frame: Annotated[
+        bool,
+        typer.Option("--save-frame", help="Also write data/zones_<camera>.png for the docs."),
+    ] = False,
+) -> None:
+    """Draw zone polygons on the camera's first frame and save them to the config."""
+    cfg = _load(config)
+    cam = next((c for c in cfg.cameras if c.id == camera), None)
+    if cam is None:
+        known = ", ".join(c.id for c in cfg.cameras) or "none"
+        _fail(f"Unknown camera id {camera!r} (configured: {known})")
+    try:
+        with open_source(cam.source, max_retries=3) as src:
+            frame = next(src, None)
+    except (OSError, RuntimeError) as exc:  # missing/unopenable source
+        _fail(f"error: {exc}")
+    if frame is None:
+        _fail(f"error: could not read a frame from camera {camera!r}")
+    if save_frame:
+        out = Path("data") / f"zones_{camera}.png"
+        write_reference_frame(frame.image, out)
+        typer.echo(f"wrote {out}")
+    result = run_zone_editor(frame.image, cam.zones, window=f"securita zones: {camera}")
+    if result is None:
+        typer.echo("quit without saving")
+        return
+    try:
+        apply_zones(config, camera, result)
+    except (OSError, ValidationError) as exc:
+        _fail(f"error: cannot save zones to {config}: {exc}")
+    typer.echo(f"saved {len(result)} zone(s) for camera {camera!r} to {config}")
