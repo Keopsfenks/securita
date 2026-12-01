@@ -1,12 +1,14 @@
 # One-command demo: `docker compose up --build`
 # Requires data/demo.mp4 (see scripts/fetch_demo.py or supply your own consented footage).
-# Services run as your host uid/gid so they can write to ./data and ./clips:
-#   mkdir -p data clips && UID=$(id -u) GID=$(id -g) docker compose up --build
+# Services run as HOST_UID:HOST_GID (default 1000:1000) so they can write to ./data and ./clips.
+# On Linux:  mkdir -p data clips && HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up --build
+# or put HOST_UID=1000 / HOST_GID=1000 in a .env file next to this file.
+# Docker Desktop (Windows/macOS) needs no action.
 services:
   pipeline:
     build: .
     image: securita:demo
-    user: "${UID:-1000}:${GID:-1000}"
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     command: ["run", "--config", "config/demo.yaml", "--camera", "demo"]
     environment:
       SECURITA_TELEGRAM_BOT_TOKEN: "${SECURITA_TELEGRAM_BOT_TOKEN:-}"
@@ -20,7 +22,7 @@ services:
 
   web:
     image: securita:demo
-    user: "${UID:-1000}:${GID:-1000}"
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     command: ["web", "--config", "config/demo.yaml"]
     ports:
       # Localhost only: the panel has no authentication.
