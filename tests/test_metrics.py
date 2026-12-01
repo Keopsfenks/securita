@@ -46,6 +46,12 @@ def test_each_prediction_matches_once() -> None:
     assert (r.tp, r.fp, r.fn) == (1, 0, 1)
 
 
+def test_nested_truths_matched_optimally() -> None:
+    # Sorting by start would give 4.5 to the long truth and leave 9.0 unmatched.
+    r = match_events([4.5, 9.0], [(0.0, 10.0), (4.0, 5.0)])
+    assert (r.tp, r.fp, r.fn) == (2, 0, 0)
+
+
 def test_empty_preds_and_truths() -> None:
     r = match_events([], [])
     assert (r.tp, r.fp, r.fn, r.precision, r.recall) == (0, 0, 0, 1.0, 1.0)
@@ -56,7 +62,33 @@ def test_empty_preds_and_truths() -> None:
 def test_false_alarms_per_hour() -> None:
     assert false_alarms_per_hour(3, 1800.0) == pytest.approx(6.0)
     assert false_alarms_per_hour(0, 100.0) == 0.0
-    assert false_alarms_per_hour(2, 0.0) == 0.0
+    assert false_alarms_per_hour(2, 0.0) is None
+
+
+def test_eval_table_prints_na_for_zero_duration() -> None:
+    from securita.eval.metrics import VideoResult, format_eval_table
+
+    table = format_eval_table([VideoResult("empty.mp4", 0.0, 0, 1, match_events([1.0], []))])
+    rows = [ln for ln in table.splitlines() if ln.startswith("| empty.mp4")]
+    assert rows[0].rstrip(" |").endswith("n/a")
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"start": 5.0, "end": 4.0, "type": "CONCEALMENT"},
+        {"start": -1.0, "end": 4.0, "type": "CONCEALMENT"},
+        {"start": 1.0, "end": -0.5, "type": "CONCEALMENT"},
+    ],
+)
+def test_label_validator_rejects_bad_intervals(tmp_path: Path, event: dict) -> None:
+    from securita.eval.metrics import load_labels
+
+    (tmp_path / "a.json").write_text(
+        json.dumps({"video": "a.mp4", "events": [event]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="invalid label file"):
+        load_labels(tmp_path)
 
 
 # -- eval CLI -------------------------------------------------------------
@@ -112,8 +144,8 @@ def test_cli_eval_total_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert (total["truths"], total["preds"]) == ("2", "2")
     assert (total["TP"], total["FP"], total["FN"]) == ("1", "1", "1")
     assert (total["precision"], total["recall"]) == ("0.50", "0.50")
-    assert float(total["duration_s"]) == pytest.approx(39.6, abs=0.5)
-    assert float(total["FA/h"]) == pytest.approx(1 / (39.6 / 3600), rel=0.05)
+    assert float(total["duration_s"]) == pytest.approx(23.6, abs=0.5)
+    assert float(total["FA/h"]) == pytest.approx(1 / (23.6 / 3600), rel=0.05)
 
 
 def test_cli_eval_bad_labels_dir_exits_2(tmp_path: Path) -> None:

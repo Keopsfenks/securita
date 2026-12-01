@@ -25,34 +25,27 @@ def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 class _Track:
     track_id: int
     bbox: np.ndarray
+    last_t: float  # source time of the last matched detection
     hits: int = 1
-    missed: int = 0
 
 
 class PersonTracker:
     """Greedy IoU tracker; deliberately simple, swappable for ByteTrack later.
 
     Tracks are matched to new poses by highest IoU first (>= ``min_iou``). A track is
-    returned once it has ``min_hits`` hits and is deleted after more than ``max_missed``
-    consecutive missed frames (default: ``frame_rate``, about one second).
-    The ``t`` argument of ``update`` is accepted for interface stability and unused.
+    returned once it has ``min_hits`` hits. Time logic uses the source timestamp ``t``:
+    a confirmed track is deleted once unmatched for more than ``max_gap_s`` seconds; a
+    tentative (unconfirmed) track is deleted on its first missed frame.
     """
 
-    def __init__(
-        self,
-        frame_rate: int = 15,
-        min_iou: float = 0.3,
-        min_hits: int = 2,
-        max_missed: int | None = None,
-    ) -> None:
+    def __init__(self, max_gap_s: float = 1.5, min_iou: float = 0.3, min_hits: int = 2) -> None:
+        self.max_gap_s = max_gap_s
         self.min_iou = min_iou
         self.min_hits = min_hits
-        self.max_missed = frame_rate if max_missed is None else max_missed
         self._tracks: list[_Track] = []
         self._next_id = 1
 
     def update(self, poses: list[PersonPose], t: float) -> list[TrackedPerson]:
-        del t  # unused; kept for interface stability
         boxes = np.array([p.bbox for p in poses], dtype=np.float64).reshape(-1, 4)
         track_boxes = np.array([tr.bbox for tr in self._tracks]).reshape(-1, 4)
         iou = _iou_matrix(track_boxes, boxes)
@@ -70,14 +63,11 @@ class PersonTracker:
                 matched[pi] = ti
                 used_tracks.add(ti)
 
-        for ti, tr in enumerate(self._tracks):
-            if ti not in used_tracks:
-                tr.missed += 1
         for pi, ti in matched.items():
             tr = self._tracks[ti]
             tr.bbox = boxes[pi].copy()
             tr.hits += 1
-            tr.missed = 0
+            tr.last_t = t
 
         result: list[TrackedPerson] = []
         new_tracks: list[_Track] = []
@@ -85,11 +75,16 @@ class PersonTracker:
             if pi in matched:
                 tr = self._tracks[matched[pi]]
             else:
-                tr = _Track(self._next_id, boxes[pi].copy())
+                tr = _Track(self._next_id, boxes[pi].copy(), last_t=t)
                 self._next_id += 1
                 new_tracks.append(tr)
             if tr.hits >= self.min_hits:
                 result.append(TrackedPerson(tr.track_id, pose))
 
-        self._tracks = [tr for tr in self._tracks if tr.missed <= self.max_missed] + new_tracks
+        kept = [
+            tr
+            for ti, tr in enumerate(self._tracks)
+            if ti in used_tracks or (tr.hits >= self.min_hits and t - tr.last_t <= self.max_gap_s)
+        ]
+        self._tracks = kept + new_tracks
         return result

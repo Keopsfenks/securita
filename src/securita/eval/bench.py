@@ -9,7 +9,6 @@ from securita.sources import open_source
 from securita.tracking import PersonTracker
 
 WARMUP_FRAMES = 10
-TRACKER_FRAME_RATE = 15
 
 EstimatorFactory = Callable[[str, str], PoseEstimator]
 
@@ -36,7 +35,7 @@ def measure_fps(
     Decoding time is excluded. Fewer frames are measured if the video is shorter.
     """
     estimator = factory(mode, device)
-    tracker = PersonTracker(frame_rate=TRACKER_FRAME_RATE)
+    tracker = PersonTracker()
     measured = 0
     elapsed = 0.0
     with open_source(video) as source:

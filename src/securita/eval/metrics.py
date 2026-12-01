@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 TOLERANCE_S = 2.0
 TRUTH_TYPE = "CONCEALMENT"
@@ -35,13 +35,15 @@ def match_events(
     truths: list[tuple[float, float]],
     tolerance: float = TOLERANCE_S,
 ) -> MatchResult:
-    """Greedy-by-time matching of prediction times to truth intervals.
+    """Maximum matching of prediction times to truth intervals.
 
     A prediction matches a truth when it lies in ``[start - tolerance, end + tolerance]``.
-    Each truth and each prediction is matched at most once. Precision/recall are 1.0 when
-    their denominator is 0.
+    Each truth and each prediction is matched at most once. Predictions are taken in time
+    order and each goes to the earliest-ending free truth that contains it, which is
+    optimal for point-to-interval matching (nested intervals included). Precision/recall
+    are 1.0 when their denominator is 0.
     """
-    free = sorted(truths)
+    free = sorted(truths, key=lambda iv: (iv[1], iv[0]))
     tp = 0
     for t in sorted(preds):
         for i, (start, end) in enumerate(free):
@@ -54,14 +56,23 @@ def match_events(
     return MatchResult(tp, fp, fn, _ratio(tp, tp + fp), _ratio(tp, tp + fn))
 
 
-def false_alarms_per_hour(fp: int, duration_s: float) -> float:
-    return fp / (duration_s / 3600.0) if duration_s > 0 else 0.0
+def false_alarms_per_hour(fp: int, duration_s: float) -> float | None:
+    """False alarms per hour, or None when the duration is zero (undefined)."""
+    return fp / (duration_s / 3600.0) if duration_s > 0 else None
 
 
 class LabelEvent(BaseModel):
     start: float
     end: float
     type: str
+
+    @model_validator(mode="after")
+    def _valid_interval(self) -> "LabelEvent":
+        if self.start < 0 or self.end < 0:
+            raise ValueError("start and end must not be negative")
+        if self.start > self.end:
+            raise ValueError("start must not be after end")
+        return self
 
 
 class LabelFile(BaseModel):
@@ -141,6 +152,7 @@ def format_eval_table(results: list[VideoResult]) -> str:
     ]
     for r in rows:
         m = r.match
+        fa_h = false_alarms_per_hour(m.fp, r.duration_s)
         cells = (
             r.name,
             f"{r.duration_s:.1f}",
@@ -151,7 +163,7 @@ def format_eval_table(results: list[VideoResult]) -> str:
             str(m.fn),
             f"{m.precision:.2f}",
             f"{m.recall:.2f}",
-            f"{false_alarms_per_hour(m.fp, r.duration_s):.1f}",
+            "n/a" if fa_h is None else f"{fa_h:.1f}",
         )
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

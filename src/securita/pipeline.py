@@ -1,6 +1,12 @@
-"""Per-camera pipeline: source -> pose -> tracking -> events -> rules -> clips/store."""
+"""Per-camera pipeline: source -> pose -> tracking -> events -> rules -> clips/store.
+
+Incidents are linked by rule-engine episode, not by time: a HIGH alert flagged
+``is_upgrade`` whose ``(track_id, episode)`` already produced an incident updates that
+incident (same DB row, extended or second clip); every other alert is a new incident.
+"""
 
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,7 +18,7 @@ from securita.config import AppConfig
 from securita.events import EventExtractor
 from securita.notify import Notifier
 from securita.overlay import draw_skeleton, draw_zones
-from securita.pose import PoseEstimator, RtmlibPoseEstimator
+from securita.pose import PoseEstimator, RtmlibPoseEstimator, trackable
 from securita.privacy import blur_faces
 from securita.rules import RuleEngine
 from securita.sources import FrameSource, open_source
@@ -23,10 +29,20 @@ from securita.zones import ZoneMap
 
 log = logging.getLogger(__name__)
 
-TRACKER_FRAME_RATE = 15
-
 # (alert, clip path or None, is_upgrade of an earlier incident)
 AlertCallback = Callable[[Alert, Path | None, bool], None]
+
+# (track_id, episode) -> alert row id (live) or True (dry run)
+IncidentKey = tuple[int, int]
+
+
+def incident_key(alert: Alert) -> IncidentKey:
+    return (alert.track_id, alert.episode)
+
+
+def is_incident_upgrade(alert: Alert, incidents: dict[IncidentKey, int | bool]) -> bool:
+    """True if ``alert`` upgrades an incident already recorded in ``incidents``."""
+    return alert.is_upgrade and incident_key(alert) in incidents
 
 
 class Pipeline:
@@ -38,6 +54,7 @@ class Pipeline:
         estimator: PoseEstimator | None = None,
         notifier: Notifier | None = None,
         dry_run: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         camera = next((c for c in config.cameras if c.id == camera_id), None)
         if camera is None:
@@ -47,6 +64,7 @@ class Pipeline:
         self.notifier = notifier
         self._estimator = estimator
         self.dry_run = dry_run
+        self._clock = clock  # wall clock for periodic retention, injectable for tests
         self.last_t = 0.0  # source time of the last processed frame (the video's duration)
 
     def run(
@@ -64,14 +82,15 @@ class Pipeline:
             config.rules,
             zone_map.has_kind("checkout") and zone_map.has_kind("exit"),
         )
-        tracker = PersonTracker(frame_rate=TRACKER_FRAME_RATE)
+        tracker = PersonTracker(max_gap_s=config.rules.tracker_max_gap_s)
         pre_s, post_s = storage.clip_pre_s, storage.clip_post_s
 
         source: FrameSource | None = None
         store: AlertStore | None = None
         recorder: ClipRecorder | None = None
-        last_alert_t: dict[int, float] = {}
-        last_new_t: dict[int, float] = {}  # dry run: t of the last new incident per track
+        last_alert_t: dict[int, float] = {}  # for the skeleton highlight
+        incidents: dict[IncidentKey, int | bool] = {}
+        last_purge = self._clock()
         self.last_t = 0.0
         try:
             if not self.dry_run:
@@ -84,17 +103,22 @@ class Pipeline:
             for frame in source:
                 self.last_t = frame.t
                 poses = estimator.estimate(frame.image)
-                people = tracker.update(poses, frame.t)
+                tracked = [p for p in poses if trackable(p, config.rules.kp_min_score)]
+                people = tracker.update(tracked, frame.t)
                 alerts: list[Alert] = []
                 for event in extractor.update(people, frame.t):
                     alert = rules.process(event)
                     if alert is not None:
                         alerts.append(alert)
-                rules.expire(frame.t, {p.track_id for p in people})
+                for tid in rules.expire(frame.t, {p.track_id for p in people}):
+                    last_alert_t.pop(tid, None)
+                    for key in [k for k in incidents if k[0] == tid]:
+                        del incidents[key]
 
                 annotated = frame.image
                 if storage.blur_faces:
-                    # Blur every raw pose: unconfirmed tracks and pre-roll must not leak faces.
+                    # Blur every detected person, even partial or unconfirmed ones and the
+                    # pre-roll, so no face leaks into clips or snapshots.
                     annotated = blur_faces(annotated, poses)
                 annotated = draw_zones(annotated, zone_map)
                 highlight = {t for t, at in last_alert_t.items() if frame.t - at <= post_s}
@@ -110,11 +134,15 @@ class Pipeline:
                 for alert in alerts:
                     last_alert_t[alert.track_id] = alert.t
                     if store is not None and recorder is not None:
-                        self._handle_alert(
-                            alert, store, recorder, pre_s + post_s, on_alert, annotated
-                        )
+                        self._handle_alert(alert, store, recorder, incidents, on_alert, annotated)
                     else:
-                        self._handle_alert_dry(alert, pre_s + post_s, last_new_t, on_alert)
+                        self._handle_alert_dry(alert, incidents, on_alert)
+
+                if store is not None:
+                    now = self._clock()
+                    if now - last_purge >= storage.purge_interval_s:
+                        last_purge = now
+                        self._purge(store)
 
                 if show:
                     cv2.imshow(f"securita - {camera.id}", annotated)
@@ -135,6 +163,15 @@ class Pipeline:
                         cv2.destroyAllWindows()
                     self._close_notifier()
 
+    def _purge(self, store: AlertStore) -> None:
+        storage = self.config.storage
+        try:
+            n = store.purge_older_than(storage.retention_days, clips_dir=Path(storage.clips_dir))
+            if n:
+                log.info("retention: purged %d alert(s)", n)
+        except Exception:
+            log.exception("periodic purge failed")
+
     def _close_notifier(self) -> None:
         close = getattr(self.notifier, "close", None)
         if callable(close):
@@ -147,21 +184,45 @@ class Pipeline:
     def _fps(source: FrameSource | None) -> float:
         return source.measured_fps if source is not None else 0.0
 
+    def _upgrade_clip(
+        self, alert: Alert, alert_id: int, store: AlertStore, recorder: ClipRecorder
+    ) -> Path | None:
+        """Extend the incident's clip if still open, else record a second clip."""
+        record = store.get(alert_id)
+        if record is not None and record.clip_path:
+            main = Path(record.clip_path)
+            if recorder.extend(main, alert.t + self.config.storage.clip_post_s):
+                return main
+        try:
+            clip_path = recorder.start(alert)
+        except (RuntimeError, OSError):
+            log.exception("could not start upgrade clip")
+            return None
+        try:
+            store.set_upgrade_clip(alert_id, str(clip_path))
+        except Exception:
+            log.exception("could not store upgrade clip")
+        return clip_path
+
     def _handle_alert(
         self,
         alert: Alert,
         store: AlertStore,
         recorder: ClipRecorder,
-        window_s: float,
+        incidents: dict[IncidentKey, int | bool],
         on_alert: AlertCallback | None,
         snapshot: np.ndarray | None = None,
     ) -> None:
         """Store/clip the alert, then notify. ``snapshot`` must be the face-blurred frame."""
-        existing_id = store.upgrade_recent(alert, window_s)
+        is_upgrade = is_incident_upgrade(alert, incidents)
         clip_path: Path | None
-        if existing_id is not None:
-            record = store.get(existing_id)
-            clip_path = Path(record.clip_path) if record and record.clip_path else None
+        if is_upgrade:
+            alert_id = int(incidents[incident_key(alert)])
+            try:
+                store.upgrade(alert_id, alert)
+            except Exception:
+                log.exception("could not upgrade alert")
+            clip_path = self._upgrade_clip(alert, alert_id, store, recorder)
         else:
             try:
                 clip_path = recorder.start(alert)
@@ -169,12 +230,14 @@ class Pipeline:
                 log.exception("could not start alert clip")
                 clip_path = None
             try:
-                store.add(alert, str(clip_path) if clip_path is not None else "")
+                incidents[incident_key(alert)] = store.add(
+                    alert, str(clip_path) if clip_path is not None else ""
+                )
             except Exception:
                 log.exception("could not store alert")
         if on_alert is not None:
             try:
-                on_alert(alert, clip_path, existing_id is not None)
+                on_alert(alert, clip_path, is_upgrade)
             except Exception:
                 log.exception("on_alert callback failed")
         if self.notifier is not None:
@@ -186,15 +249,13 @@ class Pipeline:
     def _handle_alert_dry(
         self,
         alert: Alert,
-        window_s: float,
-        last_new_t: dict[int, float],
+        incidents: dict[IncidentKey, int | bool],
         on_alert: AlertCallback | None,
     ) -> None:
-        """Dry run: no store, so emulate upgrade de-duplication in memory."""
-        previous = last_new_t.get(alert.track_id)
-        is_upgrade = previous is not None and 0 <= alert.t - previous <= window_s
+        """Dry run: no store or clips; the same episode-based incident decision."""
+        is_upgrade = is_incident_upgrade(alert, incidents)
         if not is_upgrade:
-            last_new_t[alert.track_id] = alert.t
+            incidents[incident_key(alert)] = True
         if on_alert is not None:
             try:
                 on_alert(alert, None, is_upgrade)

@@ -41,6 +41,7 @@ class RuleConfig(BaseModel):
     alert_threshold: float = 0.5
     high_threshold: float = 0.9
     cooldown_s: float = 10.0
+    tracker_max_gap_s: float = 1.5  # a track unmatched for longer than this is dropped
 
 
 class PoseConfig(BaseModel):
@@ -55,6 +56,7 @@ class StorageConfig(BaseModel):
     clip_pre_s: float = 5.0
     clip_post_s: float = 5.0
     blur_faces: bool = True
+    purge_interval_s: float = 3600.0  # `run` re-applies retention this often (wall clock)
 
 
 class WebConfig(BaseModel):

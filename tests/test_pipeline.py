@@ -1,8 +1,15 @@
-"""End-to-end pipeline and CLI tests with a scripted fake pose estimator."""
+"""End-to-end pipeline and CLI tests with a scripted fake pose estimator.
 
+Videos are tiny (320x180) unless a test inspects face blurring: the scripted poses only
+use keypoint coordinates, so the frame size does not matter to the rules.
+"""
+
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import cv2
+import httpx
 import numpy as np
 import pytest
 import yaml
@@ -11,16 +18,26 @@ from typer.testing import CliRunner
 from securita import cli
 from securita.cli import app
 from securita.config import AppConfig, load_config
+from securita.notify import TelegramNotifier
 from securita.pipeline import Pipeline
 from securita.store import AlertStore
-from securita.types import Alert, PersonPose
+from securita.types import Alert, AlertLevel, EventType, PersonPose
 from tests.synthetic import make_pose
 
 FPS = 10
 L_WRIST = 9
 SHELF_WRIST = (250.0, 400.0)
 TORSO_WRIST = (640.0, 350.0)
-W, H = 1280, 720
+W, H = 320, 180  # small synthetic frames: fast to write, decode and encode
+BIG_W, BIG_H = 1280, 720  # face-blur tests need the face box inside the frame
+
+def _zone(name: str, kind: str, x0: int, y0: int, x1: int, y1: int) -> dict:
+    return {"name": name, "kind": kind, "polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+
+
+SHELF = _zone("shelf-a", "shelf", 100, 300, 400, 500)
+CHECKOUT = _zone("till", "checkout", 0, 650, 100, 720)
+EXIT = _zone("door", "exit", 1050, 0, 1280, 720)
 
 
 class ScriptedEstimator:
@@ -41,28 +58,45 @@ class ScriptedEstimator:
         return [make_pose()]
 
 
-def write_video(path: Path, seconds: int = 10) -> None:
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (W, H))
+class TheftEstimator:
+    """Conceal (alert ~1.3 s), browse ``browse_s`` seconds, then walk right into the exit.
+
+    Walking starts at ``2 + browse_s`` at 250 px/s; the feet enter the exit zone
+    (x >= 1050) about 1.7 s later and stay there.
+    """
+
+    def __init__(self, browse_s: float) -> None:
+        self.walk_start = 2.0 + browse_s
+        self.n = 0
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        t = self.n / FPS
+        self.n += 1
+        if 0.5 - 1e-9 <= t <= 0.7 + 1e-9:
+            return [make_pose(kp={L_WRIST: SHELF_WRIST})]
+        if 0.8 - 1e-9 <= t <= 1.8 + 1e-9:
+            return [make_pose(kp={L_WRIST: TORSO_WRIST})]
+        if t < self.walk_start:
+            return [make_pose()]
+        return [make_pose(offset=(min(500.0, (t - self.walk_start) * 250.0), 0.0))]
+
+
+def write_video(
+    path: Path, seconds: float = 6, size: tuple[int, int] = (W, H), image: np.ndarray | None = None
+) -> None:
+    w, h = size
+    frame = np.zeros((h, w, 3), dtype=np.uint8) if image is None else image
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (w, h))
     assert writer.isOpened()
-    for _ in range(seconds * FPS):
-        writer.write(np.zeros((H, W, 3), dtype=np.uint8))
+    for _ in range(int(round(seconds * FPS))):
+        writer.write(frame)
     writer.release()
 
 
-def make_config_dict(tmp_path: Path, video: Path) -> dict:
+def make_config_dict(tmp_path: Path, video: Path, zones: list[dict] | None = None) -> dict:
     return {
         "cameras": [
-            {
-                "id": "demo",
-                "source": str(video),
-                "zones": [
-                    {
-                        "name": "shelf-a",
-                        "kind": "shelf",
-                        "polygon": [[100, 300], [400, 300], [400, 500], [100, 500]],
-                    }
-                ],
-            }
+            {"id": "demo", "source": str(video), "zones": zones if zones is not None else [SHELF]}
         ],
         "storage": {
             "db_path": str(tmp_path / "db" / "s.db"),
@@ -72,17 +106,22 @@ def make_config_dict(tmp_path: Path, video: Path) -> dict:
     }
 
 
+def write_config(tmp_path: Path, video: Path, zones: list[dict] | None = None) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video, zones)), encoding="utf-8")
+    return path
+
+
 @pytest.fixture
 def config_path(tmp_path: Path) -> Path:
     video = tmp_path / "in.mp4"
     write_video(video)
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video)), encoding="utf-8")
-    return path
+    return write_config(tmp_path, video)
 
 
 def clip_files(config: AppConfig) -> list[Path]:
-    return sorted(Path(config.storage.clips_dir).glob("*.mp4"))
+    d = Path(config.storage.clips_dir)
+    return sorted([*d.glob("*.mp4"), *d.glob("*.webm")])
 
 
 def clip_frame_count(path: Path) -> int:
@@ -105,19 +144,21 @@ def test_pipeline_end_to_end_with_fake_pose(config_path: Path) -> None:
     assert len(rows) == 1
     assert rows[0].camera_id == "demo"
     assert rows[0].reasons == ["concealment"]
+    assert rows[0].upgrade_clip_path is None
     files = clip_files(config)
     assert len(files) == 1
-    assert Path(rows[0].clip_path) == files[0]
-    assert len(seen) == 1 and seen[0][1] == files[0]
+    assert Path(rows[0].clip_path) == files[0].resolve()
+    assert Path(rows[0].clip_path).is_absolute()
+    assert len(seen) == 1 and seen[0][1] == files[0].resolve()
     assert clip_frame_count(files[0]) > 20
 
 
 def test_pipeline_flushes_on_eof(config_path: Path) -> None:
     config = load_config(config_path)
-    Pipeline(config, "demo", estimator=ScriptedEstimator(8.0)).run()
+    Pipeline(config, "demo", estimator=ScriptedEstimator(4.0)).run()
     files = clip_files(config)
     assert len(files) == 1
-    # alert ~t=8.8, post window would end at 13.8 but the source ends at 9.9
+    # alert ~t=4.8, post window would end at 9.8 but the source ends at 5.9
     assert clip_frame_count(files[0]) > 10
 
 
@@ -146,23 +187,22 @@ class CaptureNotifier:
         self.closed = True
 
 
+def _noise() -> np.ndarray:
+    return np.random.default_rng(1).integers(0, 256, size=(BIG_H, BIG_W, 3), dtype=np.uint8)
+
+
 def test_snapshot_is_blurred_annotated_frame_and_notifier_closed(tmp_path: Path) -> None:
-    noise = np.random.default_rng(1).integers(0, 256, size=(H, W, 3), dtype=np.uint8)
+    noise = _noise()
     video = tmp_path / "noisy.mp4"
-    writer = cv2.VideoWriter(str(video), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (W, H))
-    for _ in range(5 * FPS):
-        writer.write(noise)
-    writer.release()
-    path = tmp_path / "c.yaml"
-    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video)), encoding="utf-8")
-    config = load_config(path)
+    write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=noise)
+    config = load_config(write_config(tmp_path, video))
 
     notifier = CaptureNotifier()
-    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), notifier=notifier).run()
+    Pipeline(config, "demo", estimator=ScriptedEstimator(0.5), notifier=notifier).run()
 
     assert len(notifier.snapshots) == 1
     snap = notifier.snapshots[0]
-    assert snap.shape == (H, W, 3)
+    assert snap.shape == (BIG_H, BIG_W, 3)
     # Same face box as test_clip_faces_blurred_from_first_frame; raw noise has std ~74.
     # The snapshot is the annotated frame, so the skeleton overlay keeps some contrast
     # (measured ~25 after blur), hence a looser bound than the pre-roll test's /4.
@@ -171,6 +211,52 @@ def test_snapshot_is_blurred_annotated_frame_and_notifier_closed(tmp_path: Path)
     assert face_raw.std() > 50
     assert face_snap.std() < face_raw.std() / 2
     assert notifier.closed
+
+
+def test_clip_faces_blurred_from_first_frame(tmp_path: Path) -> None:
+    video = tmp_path / "noisy.mp4"
+    write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=_noise())
+    cap = cv2.VideoCapture(str(video))
+    ok, ref = cap.read()
+    cap.release()
+    assert ok
+    config = load_config(write_config(tmp_path, video))
+    Pipeline(config, "demo", estimator=ScriptedEstimator(0.5)).run()
+    clip = clip_files(config)[0]
+    cap = cv2.VideoCapture(str(clip))
+    ok, first = cap.read()
+    cap.release()
+    assert ok
+    # Face box around (640, 197), side ~107; first clip frame is pre-roll from frame 0.
+    face_ref = ref[160:235, 600:680].astype(float)
+    face_clip = first[160:235, 600:680].astype(float)
+    assert face_ref.std() > 50
+    assert face_clip.std() < face_ref.std() / 4
+
+
+def test_partial_pose_is_blurred_but_not_tracked(tmp_path: Path) -> None:
+    """A head-only person (3 face keypoints) is blurred in clips yet never tracked."""
+    noise = _noise()
+    video = tmp_path / "noisy.mp4"
+    write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=noise)
+    config = load_config(write_config(tmp_path, video))
+    head_scores = np.zeros(17)
+    head_scores[:3] = 0.9
+    head = make_pose(scores=head_scores, offset=(-400, 0), bbox=np.array([628, 180, 652, 210]))
+
+    class WithHead(ScriptedEstimator):
+        def estimate(self, image: np.ndarray) -> list[PersonPose]:
+            return [*super().estimate(image), head]
+
+    seen: list[Alert] = []
+    Pipeline(config, "demo", estimator=WithHead(0.5)).run(on_alert=lambda a, p, up: seen.append(a))
+    assert [a.track_id for a in seen] == [1]  # only the full-body person got a track
+    cap = cv2.VideoCapture(str(clip_files(config)[0]))
+    ok, first = cap.read()
+    cap.release()
+    assert ok
+    # head pose keypoints around (240, 196); raw noise std ~74.
+    assert first[185:205, 228:252].astype(float).std() < noise[185:205, 228:252].std() / 4
 
 
 def test_unknown_camera_raises(config_path: Path) -> None:
@@ -185,7 +271,7 @@ def test_cli_run_prints_alert_line(config_path: Path, monkeypatch: pytest.Monkey
     lines = [ln for ln in result.output.splitlines() if ln.startswith("[demo]")]
     assert len(lines) == 1
     assert "track #1 MEDIUM 0.50 suspicious behavior — review (CONCEALMENT) -> " in lines[0]
-    assert lines[0].endswith(".mp4")
+    assert lines[0].endswith((".mp4", ".webm"))
 
 
 def test_cli_unknown_camera_exits_2(config_path: Path) -> None:
@@ -194,28 +280,21 @@ def test_cli_unknown_camera_exits_2(config_path: Path) -> None:
     assert "zzz" in result.output
 
 
+def _old_alert(track_id: int) -> Alert:
+    return Alert("demo", track_id, 1.0, AlertLevel.MEDIUM, 0.5, (EventType.CONCEALMENT,))
+
+
+def add_old_row(config: AppConfig, track_id: int = 99) -> None:
+    with AlertStore(Path(config.storage.db_path)) as store:
+        store.add(_old_alert(track_id), "x.mp4", now=datetime.now(UTC) - timedelta(days=30))
+
+
 def test_cli_purge_prints_count(config_path: Path) -> None:
     config = load_config(config_path)
-    with AlertStore(Path(config.storage.db_path)) as store:
-        from datetime import UTC, datetime, timedelta
-
-        from securita.types import AlertLevel, EventType
-
-        alert = Alert("demo", 1, 1.0, AlertLevel.MEDIUM, 0.5, (EventType.CONCEALMENT,))
-        store.add(alert, "x.mp4", now=datetime.now(UTC) - timedelta(days=30))
+    add_old_row(config, track_id=1)
     result = CliRunner().invoke(app, ["purge", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "1"
-
-
-def add_old_row(config: AppConfig) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from securita.types import AlertLevel, EventType
-
-    with AlertStore(Path(config.storage.db_path)) as store:
-        alert = Alert("demo", 99, 1.0, AlertLevel.MEDIUM, 0.5, (EventType.CONCEALMENT,))
-        store.add(alert, "x.mp4", now=datetime.now(UTC) - timedelta(days=30))
 
 
 def test_cli_run_purges_at_start(config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,6 +305,64 @@ def test_cli_run_purges_at_start(config_path: Path, monkeypatch: pytest.MonkeyPa
     assert result.exit_code == 0, result.output
     with AlertStore(Path(config.storage.db_path)) as store:
         assert [r.track_id for r in store.list()] == [1]
+
+
+class FakeClock:
+    """Wall clock that advances ``step`` seconds per call."""
+
+    def __init__(self, step: float) -> None:
+        self.now = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        self.now += self.step
+        return self.now
+
+
+def test_run_purges_periodically(config_path: Path) -> None:
+    config = load_config(config_path)
+    config.storage.purge_interval_s = 3600.0
+    add_old_row(config)
+    # The clock never reaches the interval: the old row survives the whole run.
+    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), clock=FakeClock(0.0)).run()
+    with AlertStore(Path(config.storage.db_path)) as store:
+        assert 99 in [r.track_id for r in store.list()]
+    # 1000 s per frame: purges run every ~4 frames during the run.
+    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), clock=FakeClock(1000.0)).run()
+    with AlertStore(Path(config.storage.db_path)) as store:
+        tracks = [r.track_id for r in store.list()]
+    assert 99 not in tracks and tracks == [1, 1]
+
+
+def test_periodic_purge_failure_is_logged_not_raised(
+    config_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = load_config(config_path)
+    calls: list[float] = []
+
+    def boom(self: AlertStore, days: float, now=None, clips_dir=None) -> int:
+        calls.append(days)
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(AlertStore, "purge_older_than", boom)
+    with caplog.at_level("ERROR"):
+        Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), clock=FakeClock(4000.0)).run()
+    assert len(calls) > 10  # every frame, and the run went on
+    assert any("periodic purge failed" in r.message for r in caplog.records)
+    with AlertStore(Path(config.storage.db_path)) as store:
+        assert len(store.list()) == 1
+
+
+def test_dry_run_never_purges(config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = load_config(config_path)
+    calls: list[float] = []
+    monkeypatch.setattr(
+        AlertStore, "purge_older_than", lambda self, *a, **k: calls.append(1) or 0
+    )
+    Pipeline(
+        config, "demo", estimator=ScriptedEstimator(2.0), dry_run=True, clock=FakeClock(4000.0)
+    ).run()
+    assert calls == []
 
 
 def test_cli_missing_config_exits_2(tmp_path: Path) -> None:
@@ -254,37 +391,12 @@ def test_cli_invalid_config_exits_2(tmp_path: Path) -> None:
 
 
 def test_cli_missing_source_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    raw = make_config_dict(tmp_path, tmp_path / "missing.mp4")
-    path = tmp_path / "c.yaml"
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    path = write_config(tmp_path, tmp_path / "missing.mp4")
     monkeypatch.setattr(cli, "_make_estimator", lambda config: ScriptedEstimator(2.0))
     result = CliRunner().invoke(app, ["run", "--config", str(path), "--camera", "demo"])
     assert result.exit_code == 2
     assert "missing.mp4" in result.output
     assert "Traceback" not in result.output
-
-
-def test_upgrade_within_window_makes_no_second_clip(config_path: Path) -> None:
-    config = load_config(config_path)
-    pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0))
-    seen: list[tuple[Alert, Path | None]] = []
-    pipeline.run(on_alert=lambda a, p, up: seen.append((a, p)))
-    first_alert = seen[0][0]
-    from dataclasses import replace
-
-    from securita.clips import ClipRecorder
-    from securita.types import AlertLevel
-
-    upgraded = replace(first_alert, level=AlertLevel.HIGH, score=1.0, t=first_alert.t + 1)
-    store = AlertStore(Path(config.storage.db_path))
-    recorder = ClipRecorder(Path(config.storage.clips_dir), 5.0, 5.0, lambda: 10.0)
-    got: list[Path | None] = []
-    pipeline._handle_alert(upgraded, store, recorder, 10.0, lambda a, p, up: got.append(p))
-    rows = store.list()
-    store.close()
-    assert len(rows) == 1 and rows[0].level.value == "high"
-    assert got == [Path(rows[0].clip_path)]
-    assert len(clip_files(config)) == 1
 
 
 def test_on_alert_exception_does_not_stop_pipeline(config_path: Path) -> None:
@@ -297,34 +409,6 @@ def test_on_alert_exception_does_not_stop_pipeline(config_path: Path) -> None:
     assert len(clip_files(config)) == 1
 
 
-def test_clip_faces_blurred_from_first_frame(tmp_path: Path) -> None:
-    video = tmp_path / "noisy.mp4"
-    rng = np.random.default_rng(1)
-    noise = rng.integers(0, 256, size=(H, W, 3), dtype=np.uint8)
-    writer = cv2.VideoWriter(str(video), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (W, H))
-    for _ in range(10 * FPS):
-        writer.write(noise)
-    writer.release()
-    cap = cv2.VideoCapture(str(video))
-    ok, ref = cap.read()
-    cap.release()
-    assert ok
-    path = tmp_path / "c.yaml"
-    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video)), encoding="utf-8")
-    config = load_config(path)
-    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run()
-    clip = clip_files(config)[0]
-    cap = cv2.VideoCapture(str(clip))
-    ok, first = cap.read()
-    cap.release()
-    assert ok
-    # Face box around (640, 197), side ~107; first clip frame is pre-roll from frame 0.
-    face_ref = ref[160:235, 600:680].astype(float)
-    face_clip = first[160:235, 600:680].astype(float)
-    assert face_ref.std() > 50
-    assert face_clip.std() < face_ref.std() / 4
-
-
 def test_dry_run_writes_nothing_and_reports_alerts(config_path: Path, tmp_path: Path) -> None:
     config = load_config(config_path)
     seen: list[tuple[Alert, Path | None, bool]] = []
@@ -335,23 +419,104 @@ def test_dry_run_writes_nothing_and_reports_alerts(config_path: Path, tmp_path: 
     assert not Path(config.storage.db_path).parent.exists()
     assert not Path(config.storage.clips_dir).exists()
     assert len(seen) == 1 and seen[0][1] is None and seen[0][2] is False
-    assert pipeline.last_t == pytest.approx(9.9, abs=0.05)
+    assert pipeline.last_t == pytest.approx(5.9, abs=0.05)
 
 
-def test_dry_run_upgrade_within_window_flagged(config_path: Path) -> None:
-    from dataclasses import replace
+# -- exit path: one incident per rule-engine episode ---------------------------
 
-    from securita.types import AlertLevel
 
-    config = load_config(config_path)
-    pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), dry_run=True)
-    seen: list[tuple[Alert, bool]] = []
-    pipeline.run(on_alert=lambda a, p, up: seen.append((a, up)))
-    first = seen[0][0]
-    state: dict[int, float] = {first.track_id: first.t}
-    got: list[bool] = []
-    soon = replace(first, level=AlertLevel.HIGH, score=1.0, t=first.t + 1)
-    later = replace(first, t=first.t + 11)
-    for a in (soon, later):
-        pipeline._handle_alert_dry(a, 10.0, state, lambda a, p, up: got.append(up))
-    assert got == [True, False]
+def _theft_run(
+    tmp_path: Path, browse_s: float, dry_run: bool = False
+) -> tuple[AppConfig, list[tuple[Alert, Path | None, bool]], list[httpx.Request]]:
+    video = tmp_path / "theft.mp4"
+    write_video(video, seconds=2 + browse_s + 6)
+    config = load_config(write_config(tmp_path, video, [SHELF, CHECKOUT, EXIT]))
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    notifier = TelegramNotifier(
+        "1:TOKEN", "42", client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    seen: list[tuple[Alert, Path | None, bool]] = []
+    Pipeline(
+        config, "demo", estimator=TheftEstimator(browse_s), notifier=notifier, dry_run=dry_run
+    ).run(on_alert=lambda a, p, up: seen.append((a, p, up)))
+    return config, seen, requests
+
+
+def _assert_one_upgraded_incident(
+    seen: list[tuple[Alert, Path | None, bool]], requests: list[httpx.Request]
+) -> None:
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    assert seen[0][0].episode == seen[1][0].episode
+    assert len(requests) == 2  # Telegram: the MEDIUM, then the HIGH upgrade
+    assert b"MEDIUM" in requests[0].content and b"HIGH" in requests[1].content
+
+
+@pytest.mark.parametrize("browse_s", [2.0, 20.0])
+def test_conceal_browse_exit_is_one_high_incident(tmp_path: Path, browse_s: float) -> None:
+    config, seen, requests = _theft_run(tmp_path, browse_s)
+    _assert_one_upgraded_incident(seen, requests)
+    with AlertStore(Path(config.storage.db_path)) as store:
+        rows = store.list()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.level == AlertLevel.HIGH and row.score == 1.0
+    assert row.reasons == ["concealment", "exit"]
+    assert row.t == pytest.approx(seen[0][0].t)
+    files = clip_files(config)
+    main = Path(row.clip_path)
+    if browse_s == 2.0:
+        # Exit ~5.7 s while the first clip (until ~6.3 s) is open: it is extended.
+        assert row.upgrade_clip_path is None
+        assert files == [main]
+        assert seen[1][1] == main
+        # Unextended it would stop at ~6.3 s (63 frames); extended it runs to the end (10 s).
+        assert clip_frame_count(main) > 90
+    else:
+        # Exit ~23.7 s, long after the first clip closed: a second clip is recorded.
+        assert row.upgrade_clip_path is not None
+        extra = Path(row.upgrade_clip_path)
+        assert sorted(files) == sorted([main, extra])
+        assert seen[1][1] == extra
+        assert clip_frame_count(extra) > 20
+
+
+def test_conceal_browse_exit_dry_run_same_decision(tmp_path: Path) -> None:
+    _, seen, requests = _theft_run(tmp_path, 20.0, dry_run=True)
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    assert all(p is None for _, p, _ in seen)
+
+
+def test_eval_theft_video_counts_one_prediction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    labels = tmp_path / "labels"
+    labels.mkdir()
+    write_video(labels / "theft.mp4", seconds=2 + 20 + 6)
+    (labels / "theft.json").write_text(
+        json.dumps(
+            {"video": "theft.mp4", "events": [{"start": 0.5, "end": 1.8, "type": "CONCEALMENT"}]}
+        ),
+        encoding="utf-8",
+    )
+    cfg = write_config(tmp_path, tmp_path / "unused.mp4", [SHELF, CHECKOUT, EXIT])
+    monkeypatch.setattr(cli, "_make_estimator", lambda config: TheftEstimator(20.0))
+    result = CliRunner().invoke(app, ["eval", "--labels", str(labels), "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    rows = [
+        [c.strip() for c in ln.strip("|").split("|")]
+        for ln in result.output.splitlines()
+        if ln.startswith("|")
+    ]
+    theft = dict(zip(rows[0], rows[2], strict=True))
+    assert (theft["preds"], theft["TP"], theft["FP"], theft["FN"]) == ("1", "1", "0", "0")

@@ -1,4 +1,4 @@
-"""Pre-alert frame buffer and MP4 alert clip writer."""
+"""Pre-alert frame buffer and alert clip writer (H.264 MP4, else VP8 WebM, else mp4v MP4)."""
 
 import logging
 from collections import deque
@@ -13,24 +13,39 @@ import numpy as np
 from securita.types import Alert, Frame
 
 FALLBACK_FPS = 15.0
-# Browsers play H.264 ('avc1') but generally not MPEG-4 Part 2 ('mp4v'), so try avc1 first.
-CODECS = ("avc1", "mp4v")
+# (fourcc, file extension) in order of preference. Browsers play H.264 MP4 and VP8 WebM;
+# mp4v (MPEG-4 Part 2) MP4 is a last resort that most browsers cannot play (download only).
+CODECS: tuple[tuple[str, str], ...] = (("avc1", ".mp4"), ("VP80", ".webm"), ("mp4v", ".mp4"))
 _log = logging.getLogger(__name__)
-_warned_fallback = False
+_warned: set[str] = set()
 
 
-def _open_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.VideoWriter:
-    """Open a VideoWriter, preferring H.264 and falling back to mp4v (warned once)."""
-    global _warned_fallback
-    for codec in CODECS:
+def _open_writer(stem: Path, fps: float, size: tuple[int, int]) -> tuple[cv2.VideoWriter, Path]:
+    """Open a writer at ``stem`` + the extension of the first codec that opens.
+
+    The extension follows the codec actually opened. H.264 is skipped for odd frame sizes
+    (4:2:0 needs even dimensions; some Windows encoders hang on them). Falling back is
+    logged once per codec.
+    """
+    w, h = size
+    for i, (codec, ext) in enumerate(CODECS):
+        if codec == "avc1" and (w % 2 or h % 2):
+            continue
+        path = stem.parent / (stem.name + ext)
+        existed = path.exists()
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*codec), fps, size)
         if writer.isOpened():
-            return writer
+            if i > 0 and codec not in _warned:
+                _warned.add(codec)
+                _log.warning("preferred clip codec unavailable; writing %s (%s) clips", codec, ext)
+            return writer, path
         writer.release()
-        if codec != CODECS[-1] and not _warned_fallback:
-            _warned_fallback = True
-            _log.warning("H.264 (avc1) video writer unavailable; falling back to mp4v clips")
-    raise RuntimeError(f"could not open video writer for {path}")
+        if not existed:
+            try:
+                path.unlink(missing_ok=True)  # leftover of the failed attempt
+            except OSError:
+                pass
+    raise RuntimeError(f"could not open a video writer for {stem}")
 
 
 class FrameRingBuffer:
@@ -55,17 +70,14 @@ class FrameRingBuffer:
 class _OpenClip:
     path: Path
     end_t: float
-    fps: float
-    writer: cv2.VideoWriter | None = None
-    size: tuple[int, int] | None = None  # (w, h)
+    writer: cv2.VideoWriter | None
+    size: tuple[int, int]  # (w, h)
 
     def write(self, annotated: np.ndarray) -> None:
         if self.writer is None:
-            h, w = annotated.shape[:2]
-            self.size = (w, h)
-            self.writer = _open_writer(self.path, self.fps, self.size)
+            raise RuntimeError(f"clip already closed: {self.path}")
         h, w = annotated.shape[:2]
-        if self.size is not None and (w, h) != self.size:
+        if (w, h) != self.size:
             annotated = cv2.resize(annotated, self.size)
         self.writer.write(annotated)
 
@@ -76,7 +88,7 @@ class _OpenClip:
 
 
 class ClipRecorder:
-    """Writes MP4 clips covering ``alert.t - pre_s`` to ``alert.t + post_s``.
+    """Writes clips covering ``alert.t - pre_s`` to ``alert.t + post_s``.
 
     Several clips may be open at once (alerts on different tracks close together).
     """
@@ -117,20 +129,47 @@ class ClipRecorder:
             raise error
 
     def start(self, alert: Alert) -> Path:
+        """Open a clip for ``alert`` (pre-roll from the buffer) and return its path.
+
+        The extension (.mp4 or .webm) depends on the codec that opened. Needs at least one
+        buffered frame (``on_frame`` runs before alerts) to know the frame size.
+        """
+        frames = self._buffer.frames()
+        if not frames:
+            raise RuntimeError("no buffered frame to size the clip")
         self._dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        name = f"{alert.camera_id}_{stamp}_t{alert.t:.1f}_track{alert.track_id}.mp4"
-        path = self._dir / name
+        stem = self._dir.resolve() / (
+            f"{alert.camera_id}_{stamp}_t{alert.t:.1f}_track{alert.track_id}"
+        )
         fps = self._fps_provider()
         if fps <= 0:
             fps = FALLBACK_FPS
-        clip = _OpenClip(path=path, end_t=alert.t + self._post_s, fps=fps)
+        h, w = frames[-1][1].shape[:2]
+        writer, path = _open_writer(stem, fps, (w, h))
+        clip = _OpenClip(path=path, end_t=alert.t + self._post_s, writer=writer, size=(w, h))
         start_t = alert.t - self._pre_s
-        for frame, annotated in self._buffer.frames():
-            if start_t <= frame.t <= clip.end_t:
-                clip.write(annotated)
+        try:
+            for frame, annotated in frames:
+                if start_t <= frame.t <= clip.end_t:
+                    clip.write(annotated)
+        except Exception:
+            clip.close()  # never leak the writer
+            raise
         self._open.append(clip)
         return path
+
+    def extend(self, path: Path, new_end_t: float) -> bool:
+        """Keep the open clip at ``path`` recording until at least ``new_end_t``.
+
+        Returns False if that clip is no longer open (already finalized).
+        """
+        target = Path(path).resolve()
+        for clip in self._open:
+            if clip.path.resolve() == target:
+                clip.end_t = max(clip.end_t, new_end_t)
+                return True
+        return False
 
     def flush(self) -> None:
         """Finalize every still-open clip (e.g. the source ended)."""

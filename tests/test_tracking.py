@@ -50,20 +50,38 @@ def test_new_person_not_returned_on_first_frame():
 
 
 def test_track_survives_short_gap():
-    tracker = PersonTracker(max_missed=3)
+    tracker = PersonTracker(max_gap_s=1.5)
     tracker.update([make_pose()], t=0.0)
     tid = tracker.update([make_pose()], t=0.1)[0].track_id
-    for k in range(3):
-        assert tracker.update([], t=0.2 + k * 0.1) == []
-    assert tracker.update([make_pose()], t=0.6)[0].track_id == tid
+    for k in range(5):
+        assert tracker.update([], t=0.2 + k * 0.3) == []
+    assert tracker.update([make_pose()], t=1.6)[0].track_id == tid  # gap 1.5 s
 
 
 def test_track_lost_after_long_gap_gets_new_id():
-    tracker = PersonTracker(max_missed=3)
+    tracker = PersonTracker(max_gap_s=1.5)
     tracker.update([make_pose()], t=0.0)
     tid = tracker.update([make_pose()], t=0.1)[0].track_id
-    for k in range(4):
-        tracker.update([], t=0.2 + k * 0.1)
-    tracker.update([make_pose()], t=0.7)
-    out = tracker.update([make_pose()], t=0.8)
+    tracker.update([], t=1.7)  # 1.6 s without a match -> dropped
+    tracker.update([make_pose()], t=1.8)
+    out = tracker.update([make_pose()], t=1.9)
     assert out[0].track_id != tid
+
+
+def test_gap_is_measured_in_seconds_not_frames():
+    # Many missed frames within the gap keep the track (a high-FPS source).
+    tracker = PersonTracker(max_gap_s=1.5)
+    tracker.update([make_pose()], t=0.0)
+    tid = tracker.update([make_pose()], t=0.01)[0].track_id
+    for k in range(100):
+        tracker.update([], t=0.02 + k * 0.01)
+    assert tracker.update([make_pose()], t=1.2)[0].track_id == tid
+
+
+def test_tentative_track_deleted_on_first_miss():
+    tracker = PersonTracker()
+    tracker.update([make_pose()], t=0.0)  # tentative id 1
+    tracker.update([], t=0.1)  # first miss -> deleted
+    tracker.update([make_pose()], t=0.2)  # new tentative id 2
+    out = tracker.update([make_pose()], t=0.3)
+    assert out[0].track_id == 2

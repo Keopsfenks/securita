@@ -64,7 +64,8 @@ def test_clip_written_with_expected_duration(tmp_path: Path) -> None:
             path = rec.start(_alert(10.0))
     assert path is not None
     assert path.exists()
-    assert path.name.startswith("cam_") and path.name.endswith("_t10.0_track1.mp4")
+    assert path.name.startswith("cam_") and "_t10.0_track1." in path.name
+    assert path.suffix in (".mp4", ".webm")
     n = _count_frames(path)
     assert abs(n - fps * 10) <= fps * 10 * 0.1
 
@@ -130,35 +131,121 @@ def test_unopenable_writer_raises(tmp_path: Path) -> None:
         rec.start(_alert(0.0))
 
 
-def test_codec_falls_back_to_mp4v(tmp_path, monkeypatch, caplog) -> None:
-    import numpy as np
-
-    import securita.clips as clips
-
-    opened: list[str] = []
-
+def _fake_writer_cls(failing: set[str], opened: list[str], writes_fail: bool = False):
     class FakeWriter:
+        released = 0
+
         def __init__(self, path, fourcc, fps, size) -> None:
             self.tag = fourcc
+            self.path = path
             opened.append(fourcc)
 
         def isOpened(self) -> bool:  # noqa: N802
-            return self.tag != "avc1"
+            return self.tag not in failing
 
         def release(self) -> None:
-            pass
+            FakeWriter.released += 1
 
         def write(self, img) -> None:
-            pass
+            if writes_fail:
+                raise OSError("disk full")
 
         @staticmethod
         def fourcc(*chars: str) -> str:
             return "".join(chars)
 
-    monkeypatch.setattr(clips.cv2, "VideoWriter", FakeWriter)
-    monkeypatch.setattr(clips, "_warned_fallback", False)
-    clip = clips._OpenClip(path=tmp_path / "a.mp4", end_t=1.0, fps=10.0)
+    return FakeWriter
+
+
+def _recorder_with_frame(tmp_path: Path, size: tuple[int, int] = (W, H)) -> ClipRecorder:
+    rec = ClipRecorder(tmp_path, pre_s=1.0, post_s=1.0, fps_provider=lambda: 10.0)
+    img = np.zeros((size[1], size[0], 3), np.uint8)
+    rec.on_frame(Frame(0, 0.0, img), img)
+    return rec
+
+
+def test_codec_falls_back_to_vp8_webm(tmp_path, monkeypatch, caplog) -> None:
+    import securita.clips as clips
+
+    opened: list[str] = []
+    monkeypatch.setattr(clips.cv2, "VideoWriter", _fake_writer_cls({"avc1"}, opened))
+    monkeypatch.setattr(clips, "_warned", set())
+    rec = _recorder_with_frame(tmp_path)
     with caplog.at_level("WARNING"):
-        clip.write(np.zeros((8, 8, 3), np.uint8))
-    assert opened == ["avc1", "mp4v"]
+        path = rec.start(_alert(0.0))
+    assert opened == ["avc1", "VP80"]
+    assert path.suffix == ".webm"
+    assert any("VP80" in r.message for r in caplog.records)
+
+
+def test_codec_falls_back_to_mp4v(tmp_path, monkeypatch, caplog) -> None:
+    import securita.clips as clips
+
+    opened: list[str] = []
+    monkeypatch.setattr(clips.cv2, "VideoWriter", _fake_writer_cls({"avc1", "VP80"}, opened))
+    monkeypatch.setattr(clips, "_warned", set())
+    rec = _recorder_with_frame(tmp_path)
+    with caplog.at_level("WARNING"):
+        path = rec.start(_alert(0.0))
+    assert opened == ["avc1", "VP80", "mp4v"]
+    assert path.suffix == ".mp4"
     assert any("mp4v" in r.message for r in caplog.records)
+
+
+def test_odd_frame_size_skips_h264(tmp_path, monkeypatch) -> None:
+    import securita.clips as clips
+
+    opened: list[str] = []
+    monkeypatch.setattr(clips.cv2, "VideoWriter", _fake_writer_cls(set(), opened))
+    rec = _recorder_with_frame(tmp_path, size=(W + 1, H))
+    assert rec.start(_alert(0.0)).suffix == ".webm"
+    assert opened == ["VP80"]
+
+
+def test_no_codec_opens_raises(tmp_path, monkeypatch) -> None:
+    import securita.clips as clips
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        clips.cv2, "VideoWriter", _fake_writer_cls({"avc1", "VP80", "mp4v"}, opened)
+    )
+    rec = _recorder_with_frame(tmp_path)
+    with pytest.raises(RuntimeError):
+        rec.start(_alert(0.0))
+
+
+def test_failed_first_write_releases_writer(tmp_path, monkeypatch) -> None:
+    import securita.clips as clips
+
+    opened: list[str] = []
+    fake = _fake_writer_cls(set(), opened, writes_fail=True)
+    monkeypatch.setattr(clips.cv2, "VideoWriter", fake)
+    rec = _recorder_with_frame(tmp_path)
+    with pytest.raises(OSError):
+        rec.start(_alert(0.0))
+    assert fake.released == 1
+    rec.flush()
+    assert fake.released == 1  # nothing left open
+
+
+def test_start_without_buffered_frames_raises(tmp_path: Path) -> None:
+    rec = ClipRecorder(tmp_path, pre_s=1.0, post_s=1.0, fps_provider=lambda: 10.0)
+    with pytest.raises(RuntimeError):
+        rec.start(_alert(0.0))
+
+
+def test_extend_open_clip_and_closed_clip(tmp_path: Path) -> None:
+    rec = ClipRecorder(tmp_path, pre_s=1.0, post_s=1.0, fps_provider=lambda: 10.0)
+    path: Path | None = None
+    for i in range(60):
+        f, a = _frame(i, i / 10.0)
+        rec.on_frame(f, a)
+        if i == 10:
+            path = rec.start(_alert(1.0))  # would end at 2.0
+            assert rec.extend(path, 4.0)
+            assert rec.extend(path, 3.0)  # never shortens
+    assert path is not None
+    assert not rec.extend(path, 9.0)  # closed by now
+    rec.flush()
+    # frames t in [0.0, 4.0]: 41 frames
+    assert abs(_count_frames(path) - 41) <= 3

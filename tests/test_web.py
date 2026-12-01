@@ -155,3 +155,34 @@ def test_cli_web_runs_uvicorn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert calls == {"host": "127.0.0.1", "port": 8123}
     bad = CliRunner().invoke(cli.app, ["web", "--config", str(tmp_path / "nope.yaml")])
     assert bad.exit_code == 2
+
+
+def test_upgrade_clip_route_and_webm_media_type(cfg: AppConfig) -> None:
+    clips = Path(cfg.storage.clips_dir)
+    clips.mkdir()
+    main, extra = clips / "a.mp4", clips / "a_up.webm"
+    main.write_bytes(b"main")
+    extra.write_bytes(b"upgrade")
+    (aid,) = _add(cfg, 1, clip=str(main))
+    (plain,) = _add(cfg, 1, clip=str(main))
+    with AlertStore(Path(cfg.storage.db_path)) as s:
+        s.set_upgrade_clip(aid, str(extra))
+    c = TestClient(create_app(cfg))
+    r = c.get(f"/clips/{aid}?which=upgrade")
+    assert r.status_code == 200 and r.content == b"upgrade"
+    assert r.headers["content-type"] == "video/webm"
+    assert c.get(f"/clips/{aid}").content == b"main"
+    assert c.get(f"/clips/{plain}?which=upgrade").status_code == 404
+    assert c.get(f"/clips/{aid}?which=bogus").status_code == 422
+    assert f"/clips/{aid}?which=upgrade" in c.get(f"/alerts/{aid}").text
+    assert "which=upgrade" not in c.get(f"/alerts/{plain}").text
+
+
+def test_upgrade_clip_outside_dir_404(cfg: AppConfig, tmp_path: Path) -> None:
+    Path(cfg.storage.clips_dir).mkdir()
+    outside = tmp_path / "secret.webm"
+    outside.write_bytes(b"x")
+    (aid,) = _add(cfg, 1)
+    with AlertStore(Path(cfg.storage.db_path)) as s:
+        s.set_upgrade_clip(aid, str(outside))
+    assert TestClient(create_app(cfg)).get(f"/clips/{aid}?which=upgrade").status_code == 404

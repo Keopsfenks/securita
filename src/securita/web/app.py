@@ -15,6 +15,7 @@ from securita.store import AlertRecord, AlertStore
 PAGE_SIZE = 50
 _TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 _FEEDBACK_LABELS = {"true_positive": "True positive", "false_positive": "False positive"}
+_MEDIA_TYPES = {".mp4": "video/mp4", ".webm": "video/webm"}
 
 
 def _local_time(value: datetime) -> str:
@@ -81,15 +82,21 @@ def create_app(config: AppConfig) -> FastAPI:
         return _TEMPLATES.TemplateResponse(request, "alert_detail.html", {"alert": rec})
 
     @app.get("/clips/{alert_id}")
-    def clip(alert_id: int, store: Annotated[AlertStore, Depends(get_store)]) -> FileResponse:
+    def clip(
+        alert_id: int,
+        store: Annotated[AlertStore, Depends(get_store)],
+        which: Literal["main", "upgrade"] = "main",
+    ) -> FileResponse:
         rec = must_get(store, alert_id)
-        if not rec.clip_path:
+        stored = rec.upgrade_clip_path if which == "upgrade" else rec.clip_path
+        if not stored:
             raise HTTPException(status_code=404, detail="no clip")
         root = clips_dir.resolve()
-        path = Path(rec.clip_path).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        path = Path(stored).resolve()
+        media_type = _MEDIA_TYPES.get(path.suffix.lower())
+        if media_type is None or not path.is_relative_to(root) or not path.is_file():
             raise HTTPException(status_code=404, detail="clip not found")
-        return FileResponse(path, media_type="video/mp4")
+        return FileResponse(path, media_type=media_type)
 
     @app.post("/alerts/{alert_id}/feedback", response_class=HTMLResponse)
     def feedback(

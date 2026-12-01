@@ -77,7 +77,9 @@ def _load(path: Path) -> AppConfig:
 
 def _purge(config: AppConfig) -> int:
     with AlertStore(Path(config.storage.db_path)) as store:
-        return store.purge_older_than(config.storage.retention_days)
+        return store.purge_older_than(
+            config.storage.retention_days, clips_dir=Path(config.storage.clips_dir)
+        )
 
 
 @app.callback()

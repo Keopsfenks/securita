@@ -14,6 +14,15 @@
   <a href="/clips/{{ alert.id }}" download>Download the clip</a>.
 </video>
 <p class="muted"><a href="/clips/{{ alert.id }}" download>Download clip</a></p>
+{% if alert.upgrade_clip_path %}
+<h2>Upgrade clip</h2>
+<p class="muted">Recorded when this alert was upgraded after the first clip had ended.</p>
+<video controls preload="metadata" src="/clips/{{ alert.id }}?which=upgrade">
+  This clip cannot be played in your browser.
+  <a href="/clips/{{ alert.id }}?which=upgrade" download>Download the upgrade clip</a>.
+</video>
+<p class="muted"><a href="/clips/{{ alert.id }}?which=upgrade" download>Download upgrade clip</a></p>
+{% endif %}
 <h2>Review</h2>
 {% include "_feedback.html" %}
 {% endblock %}
