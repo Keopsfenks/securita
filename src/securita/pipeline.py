@@ -14,7 +14,7 @@ from securita.overlay import draw_skeleton, draw_zones
 from securita.pose import PoseEstimator, RtmlibPoseEstimator
 from securita.privacy import blur_faces
 from securita.rules import RuleEngine
-from securita.sources import open_source
+from securita.sources import FrameSource, open_source
 from securita.store import AlertStore
 from securita.tracking import PersonTracker
 from securita.types import Alert
@@ -45,7 +45,7 @@ class Pipeline:
     def run(
         self,
         show: bool = False,
-        on_alert: Callable[[Alert, Path], None] | None = None,
+        on_alert: Callable[[Alert, Path | None], None] | None = None,
     ) -> None:
         config, camera = self.config, self.camera
         storage = config.storage
@@ -60,11 +60,16 @@ class Pipeline:
         tracker = PersonTracker(frame_rate=TRACKER_FRAME_RATE)
         pre_s, post_s = storage.clip_pre_s, storage.clip_post_s
 
-        source = open_source(camera.source)
-        store = AlertStore(Path(storage.db_path))
-        recorder = ClipRecorder(Path(storage.clips_dir), pre_s, post_s, lambda: source.measured_fps)
+        source: FrameSource | None = None
+        store: AlertStore | None = None
+        recorder: ClipRecorder | None = None
         last_alert_t: dict[int, float] = {}
         try:
+            store = AlertStore(Path(storage.db_path))
+            source = open_source(camera.source)
+            recorder = ClipRecorder(
+                Path(storage.clips_dir), pre_s, post_s, lambda: self._fps(source)
+            )
             for frame in source:
                 poses = estimator.estimate(frame.image)
                 people = tracker.update(poses, frame.t)
@@ -77,7 +82,8 @@ class Pipeline:
 
                 annotated = frame.image
                 if storage.blur_faces:
-                    annotated = blur_faces(annotated, [p.pose for p in people])
+                    # Blur every raw pose: unconfirmed tracks and pre-roll must not leak faces.
+                    annotated = blur_faces(annotated, poses)
                 annotated = draw_zones(annotated, zone_map)
                 highlight = {t for t, at in last_alert_t.items() if frame.t - at <= post_s}
                 highlight |= {a.track_id for a in alerts}
@@ -98,14 +104,21 @@ class Pipeline:
                         break
         finally:
             try:
-                recorder.flush()
+                if recorder is not None:
+                    recorder.flush()
             finally:
                 try:
-                    store.close()
+                    if store is not None:
+                        store.close()
                 finally:
-                    source.close()
+                    if source is not None:
+                        source.close()
                     if show:
                         cv2.destroyAllWindows()
+
+    @staticmethod
+    def _fps(source: FrameSource | None) -> float:
+        return source.measured_fps if source is not None else 0.0
 
     def _handle_alert(
         self,
@@ -113,22 +126,28 @@ class Pipeline:
         store: AlertStore,
         recorder: ClipRecorder,
         window_s: float,
-        on_alert: Callable[[Alert, Path], None] | None,
+        on_alert: Callable[[Alert, Path | None], None] | None,
     ) -> None:
         existing_id = store.upgrade_recent(alert, window_s)
+        clip_path: Path | None
         if existing_id is not None:
             record = store.get(existing_id)
-            clip_path = Path(record.clip_path) if record is not None else Path()
+            clip_path = Path(record.clip_path) if record and record.clip_path else None
         else:
             try:
                 clip_path = recorder.start(alert)
-                store.add(alert, str(clip_path))
             except (RuntimeError, OSError):
                 log.exception("could not start alert clip")
-                clip_path = Path()
-                store.add(alert, "")
+                clip_path = None
+            try:
+                store.add(alert, str(clip_path) if clip_path is not None else "")
+            except Exception:
+                log.exception("could not store alert")
         if on_alert is not None:
-            on_alert(alert, clip_path)
+            try:
+                on_alert(alert, clip_path)
+            except Exception:
+                log.exception("on_alert callback failed")
         if self.notifier is not None:
             try:
                 self.notifier.send(alert, clip_path)

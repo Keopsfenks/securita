@@ -11,6 +11,7 @@ FACE_KPS = range(5)  # nose, l_eye, r_eye, l_ear, r_ear
 L_SHOULDER, R_SHOULDER = 5, 6
 SHOULDER_FACE_SCALE = 1.2
 BBOX_FACE_FRACTION = 0.25
+SPAN_FACE_SCALE = 1.5
 MIN_KERNEL = 31
 
 
@@ -20,13 +21,14 @@ def _face_box(pose: PersonPose, min_score: float) -> tuple[int, int, int, int] |
     if not visible:
         return None
     cx, cy = pose.keypoints[visible].mean(axis=0)
+    pts = pose.keypoints[visible]
+    span = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
+    side = max(BBOX_FACE_FRACTION * float(pose.bbox[3] - pose.bbox[1]), SPAN_FACE_SCALE * span)
     if pose.scores[L_SHOULDER] >= min_score and pose.scores[R_SHOULDER] >= min_score:
         shoulder_width = float(
             np.linalg.norm(pose.keypoints[L_SHOULDER] - pose.keypoints[R_SHOULDER])
         )
-        side = SHOULDER_FACE_SCALE * shoulder_width
-    else:
-        side = BBOX_FACE_FRACTION * float(pose.bbox[3] - pose.bbox[1])
+        side = max(side, SHOULDER_FACE_SCALE * shoulder_width)
     half = side / 2
     return (
         int(round(cx - half)),
@@ -42,7 +44,8 @@ def blur_faces(
     """Return a copy of ``image`` with each detected face box Gaussian-blurred.
 
     The face box is centred on the mean of visible facial keypoints (0-4). Its side is
-    1.2x the shoulder width when both shoulders are visible, else 0.25x the bbox height.
+    the largest of 1.2x shoulder width (when visible), 0.25x bbox height and 1.5x the span
+    of the visible face keypoints.
     Pixels outside the (image-clipped) boxes are unchanged; the input is not mutated.
     """
     out = image.copy()

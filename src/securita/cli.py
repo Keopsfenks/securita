@@ -2,9 +2,11 @@
 
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
+import yaml
+from pydantic import ValidationError
 
 from securita.config import AppConfig, load_config
 from securita.pipeline import Pipeline
@@ -33,13 +35,31 @@ def _utf8_stdout() -> None:
             pass
 
 
-def format_alert(alert: Alert, clip_path: Path) -> str:
+def format_alert(alert: Alert, clip_path: Path | None) -> str:
+    clip = clip_path if clip_path is not None else "(no clip)"
     reasons = ",".join(r.name for r in alert.reasons)
     return (
         f"[{alert.camera_id}] t={alert.t:.1f}s track #{alert.track_id} "
         f"{alert.level.value.upper()} {alert.score:.2f} "
-        f"suspicious behavior — review ({reasons}) -> {clip_path}"
+        f"suspicious behavior — review ({reasons}) -> {clip}"
     )
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code=2)
+
+
+def _load(path: Path) -> AppConfig:
+    try:
+        return load_config(path)
+    except OSError as exc:
+        _fail(f"error: cannot read config {path}: {exc.strerror or exc}")
+    except yaml.YAMLError as exc:
+        _fail(f"error: invalid YAML in {path}: {' '.join(str(exc).split())}")
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        _fail(f"error: invalid config {path}: {first['loc']}: {first['msg']}")
 
 
 def _purge(config: AppConfig) -> int:
@@ -59,18 +79,21 @@ def run(
     show: Annotated[bool, typer.Option("--show", help="Display frames; press q to quit.")] = False,
 ) -> None:
     """Process one camera, printing a line per alert."""
-    cfg = load_config(config)
+    cfg = _load(config)
     if camera not in {c.id for c in cfg.cameras}:
         known = ", ".join(c.id for c in cfg.cameras) or "none"
         typer.echo(f"Unknown camera id {camera!r} (configured: {known})", err=True)
         raise typer.Exit(code=2)
     _utf8_stdout()
     _purge(cfg)
-    pipeline = Pipeline(cfg, camera, estimator=_make_estimator(cfg))
-    pipeline.run(show=show, on_alert=lambda a, p: typer.echo(format_alert(a, p)))
+    try:
+        pipeline = Pipeline(cfg, camera, estimator=_make_estimator(cfg))
+        pipeline.run(show=show, on_alert=lambda a, p: typer.echo(format_alert(a, p)))
+    except (OSError, RuntimeError) as exc:  # missing/unopenable source, model load failure
+        _fail(f"error: {exc}")
 
 
 @app.command()
 def purge(config: ConfigOpt) -> None:
     """Delete alerts (and clips) older than storage.retention_days."""
-    typer.echo(str(_purge(load_config(config))))
+    typer.echo(str(_purge(_load(config))))

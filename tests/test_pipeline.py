@@ -96,7 +96,7 @@ def clip_frame_count(path: Path) -> int:
 
 def test_pipeline_end_to_end_with_fake_pose(config_path: Path) -> None:
     config = load_config(config_path)
-    seen: list[tuple[Alert, Path]] = []
+    seen: list[tuple[Alert, Path | None]] = []
     Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run(
         on_alert=lambda a, p: seen.append((a, p))
     )
@@ -125,7 +125,7 @@ def test_notifier_error_does_not_stop_pipeline(config_path: Path) -> None:
     config = load_config(config_path)
 
     class Boom:
-        def send(self, alert: Alert, clip_path: Path) -> None:
+        def send(self, alert: Alert, clip_path: Path | None) -> None:
             raise RuntimeError("telegram down")
 
     Pipeline(config, "demo", estimator=ScriptedEstimator(2.0), notifier=Boom()).run()
@@ -166,3 +166,120 @@ def test_cli_purge_prints_count(config_path: Path) -> None:
     result = CliRunner().invoke(app, ["purge", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "1"
+
+
+def add_old_row(config: AppConfig) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from securita.types import AlertLevel, EventType
+
+    with AlertStore(Path(config.storage.db_path)) as store:
+        alert = Alert("demo", 99, 1.0, AlertLevel.MEDIUM, 0.5, (EventType.CONCEALMENT,))
+        store.add(alert, "x.mp4", now=datetime.now(UTC) - timedelta(days=30))
+
+
+def test_cli_run_purges_at_start(config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = load_config(config_path)
+    add_old_row(config)
+    monkeypatch.setattr(cli, "_make_estimator", lambda config: ScriptedEstimator(2.0))
+    result = CliRunner().invoke(app, ["run", "--config", str(config_path), "--camera", "demo"])
+    assert result.exit_code == 0, result.output
+    with AlertStore(Path(config.storage.db_path)) as store:
+        assert [r.track_id for r in store.list()] == [1]
+
+
+def test_cli_missing_config_exits_2(tmp_path: Path) -> None:
+    result = CliRunner().invoke(
+        app, ["run", "--config", str(tmp_path / "none.yaml"), "--camera", "demo"]
+    )
+    assert result.exit_code == 2
+    assert "Traceback" not in result.output
+    assert "error" in result.output
+
+
+def test_cli_invalid_yaml_exits_2(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("cameras: [unclosed", encoding="utf-8")
+    result = CliRunner().invoke(app, ["purge", "--config", str(bad)])
+    assert result.exit_code == 2
+    assert "invalid YAML" in result.output
+
+
+def test_cli_invalid_config_exits_2(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("storage: {retention_days: soon}", encoding="utf-8")
+    result = CliRunner().invoke(app, ["purge", "--config", str(bad)])
+    assert result.exit_code == 2
+    assert "invalid config" in result.output
+
+
+def test_cli_missing_source_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = make_config_dict(tmp_path, tmp_path / "missing.mp4")
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.setattr(cli, "_make_estimator", lambda config: ScriptedEstimator(2.0))
+    result = CliRunner().invoke(app, ["run", "--config", str(path), "--camera", "demo"])
+    assert result.exit_code == 2
+    assert "missing.mp4" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_upgrade_within_window_makes_no_second_clip(config_path: Path) -> None:
+    config = load_config(config_path)
+    pipeline = Pipeline(config, "demo", estimator=ScriptedEstimator(2.0))
+    seen: list[tuple[Alert, Path | None]] = []
+    pipeline.run(on_alert=lambda a, p: seen.append((a, p)))
+    first_alert = seen[0][0]
+    from dataclasses import replace
+
+    from securita.clips import ClipRecorder
+    from securita.types import AlertLevel
+
+    upgraded = replace(first_alert, level=AlertLevel.HIGH, score=1.0, t=first_alert.t + 1)
+    store = AlertStore(Path(config.storage.db_path))
+    recorder = ClipRecorder(Path(config.storage.clips_dir), 5.0, 5.0, lambda: 10.0)
+    got: list[Path | None] = []
+    pipeline._handle_alert(upgraded, store, recorder, 10.0, lambda a, p: got.append(p))
+    rows = store.list()
+    store.close()
+    assert len(rows) == 1 and rows[0].level.value == "high"
+    assert got == [Path(rows[0].clip_path)]
+    assert len(clip_files(config)) == 1
+
+
+def test_on_alert_exception_does_not_stop_pipeline(config_path: Path) -> None:
+    config = load_config(config_path)
+
+    def boom(alert: Alert, path: Path | None) -> None:
+        raise RuntimeError("callback")
+
+    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run(on_alert=boom)
+    assert len(clip_files(config)) == 1
+
+
+def test_clip_faces_blurred_from_first_frame(tmp_path: Path) -> None:
+    video = tmp_path / "noisy.mp4"
+    rng = np.random.default_rng(1)
+    noise = rng.integers(0, 256, size=(H, W, 3), dtype=np.uint8)
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (W, H))
+    for _ in range(10 * FPS):
+        writer.write(noise)
+    writer.release()
+    cap = cv2.VideoCapture(str(video))
+    ok, ref = cap.read()
+    cap.release()
+    assert ok
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video)), encoding="utf-8")
+    config = load_config(path)
+    Pipeline(config, "demo", estimator=ScriptedEstimator(2.0)).run()
+    clip = clip_files(config)[0]
+    cap = cv2.VideoCapture(str(clip))
+    ok, first = cap.read()
+    cap.release()
+    assert ok
+    # Face box around (640, 197), side ~107; first clip frame is pre-roll from frame 0.
+    face_ref = ref[160:235, 600:680].astype(float)
+    face_clip = first[160:235, 600:680].astype(float)
+    assert face_ref.std() > 50
+    assert face_clip.std() < face_ref.std() / 4
