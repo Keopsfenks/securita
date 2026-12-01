@@ -1,0 +1,108 @@
+"""Pre-alert frame buffer and MP4 alert clip writer."""
+
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from securita.types import Alert, Frame
+
+FALLBACK_FPS = 15.0
+CODEC = "mp4v"
+
+
+class FrameRingBuffer:
+    """Keeps frames whose timestamp is within ``pre_s`` seconds of the newest one."""
+
+    def __init__(self, pre_s: float) -> None:
+        self._pre_s = pre_s
+        self._items: deque[tuple[Frame, np.ndarray]] = deque()
+
+    def push(self, frame: Frame, annotated: np.ndarray) -> None:
+        self._items.append((frame, annotated))
+        cutoff = frame.t - self._pre_s
+        while self._items and self._items[0][0].t < cutoff:
+            self._items.popleft()
+
+    def frames(self) -> list[tuple[Frame, np.ndarray]]:
+        """Buffered (frame, annotated image) pairs, oldest first."""
+        return list(self._items)
+
+
+@dataclass
+class _OpenClip:
+    path: Path
+    end_t: float
+    fps: float
+    writer: cv2.VideoWriter | None = None
+
+    def write(self, annotated: np.ndarray) -> None:
+        if self.writer is None:
+            h, w = annotated.shape[:2]
+            self.writer = cv2.VideoWriter(
+                str(self.path), cv2.VideoWriter.fourcc(*CODEC), self.fps, (w, h)
+            )
+        self.writer.write(annotated)
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.release()
+            self.writer = None
+
+
+class ClipRecorder:
+    """Writes MP4 clips covering ``alert.t - pre_s`` to ``alert.t + post_s``.
+
+    Several clips may be open at once (alerts on different tracks close together).
+    """
+
+    def __init__(
+        self,
+        clips_dir: Path,
+        pre_s: float,
+        post_s: float,
+        fps_provider: Callable[[], float],
+    ) -> None:
+        self._dir = Path(clips_dir)
+        self._pre_s = pre_s
+        self._post_s = post_s
+        self._fps_provider = fps_provider
+        self._buffer = FrameRingBuffer(pre_s)
+        self._open: list[_OpenClip] = []
+
+    def on_frame(self, frame: Frame, annotated: np.ndarray) -> None:
+        self._buffer.push(frame, annotated)
+        still_open: list[_OpenClip] = []
+        for clip in self._open:
+            if frame.t > clip.end_t:
+                clip.close()
+            else:
+                clip.write(annotated)
+                still_open.append(clip)
+        self._open = still_open
+
+    def start(self, alert: Alert) -> Path:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        name = f"{alert.camera_id}_{stamp}_t{alert.t:.1f}_track{alert.track_id}.mp4"
+        path = self._dir / name
+        fps = self._fps_provider()
+        if fps <= 0:
+            fps = FALLBACK_FPS
+        clip = _OpenClip(path=path, end_t=alert.t + self._post_s, fps=fps)
+        start_t = alert.t - self._pre_s
+        for frame, annotated in self._buffer.frames():
+            if start_t <= frame.t <= clip.end_t:
+                clip.write(annotated)
+        self._open.append(clip)
+        return path
+
+    def flush(self) -> None:
+        """Finalize every still-open clip (e.g. the source ended)."""
+        for clip in self._open:
+            clip.close()
+        self._open = []
