@@ -55,7 +55,7 @@ class StorageConfig(BaseModel):
     retention_days: int = 7
     clip_pre_s: float = 5.0
     clip_post_s: float = 5.0
-    blur_faces: bool = True
+    blur_faces: bool = False
     purge_interval_s: float = 3600.0  # `run` re-applies retention this often (wall clock)
 
 

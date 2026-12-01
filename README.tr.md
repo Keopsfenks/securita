@@ -8,7 +8,7 @@ Tam dokümantasyon (İngilizce): [README.md](README.md)
 
 - Dosya, webcam veya RTSP kaynağındaki kişileri algılar, iskeletlerini çıkarır ve takip eder. Takip saniye cinsindendir: 1,5 sn'den (`rules.tracker_max_gap_s`) uzun eşleşmeyen iz düşürülür.
 - Raf, kasa ve çıkış bölgelerine göre basit kurallarla puanlar (gövdeye gizleme, kasaya uğramadan çıkış, oyalanma).
-- Uyarı anında yüzleri bulanıklaştırılmış kısa bir kesit kaydeder (önce H.264 `.mp4`, olmazsa VP8 `.webm`, en son `mp4v` `.mp4`), SQLite'a yazar, isteğe bağlı olarak Telegram'a gönderir. Yüz noktası bulunamayan kişide kutunun üst çeyreği bulanıklaştırılır.
+- Uyarı anında kısa bir kesit kaydeder (önce H.264 `.mp4`, olmazsa VP8 `.webm`, en son `mp4v` `.mp4`), SQLite'a yazar, isteğe bağlı olarak Telegram'a gönderir. Yüz bulanıklaştırma varsayılan olarak kapalıdır; müşterilerin olduğu gerçek bir ortamda `storage.blur_faces: true` ile açın (açıkken yüz noktası bulunamayan kişide kutunun üst çeyreği bulanıklaştırılır).
 - Gizleme ile başlayan bir olay (episode), kişi ne kadar gezinirse gezinsin çıkışta tek bir kayıt olarak `high` seviyesine yükseltilir; Telegram ikinci bir mesaj gönderir. Kesit hâlâ kaydediliyorsa uzatılır, kapanmışsa ikinci bir "yükseltme kesiti" kaydedilip uyarı sayfasında gösterilir.
 - Yerel web paneliyle uyarılar "gerçek / yanlış alarm" olarak etiketlenir.
 - Yüz tanıma yoktur. Kayıtlar varsayılan olarak 7 gün sonra silinir; `securita run` bunu başlangıçta ve çalışırken saatte bir (`storage.purge_interval_s`) uygular.

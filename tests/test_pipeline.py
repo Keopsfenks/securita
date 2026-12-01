@@ -93,22 +93,30 @@ def write_video(
     writer.release()
 
 
-def make_config_dict(tmp_path: Path, video: Path, zones: list[dict] | None = None) -> dict:
+def make_config_dict(
+    tmp_path: Path, video: Path, zones: list[dict] | None = None, blur: bool | None = None
+) -> dict:
+    storage: dict = {
+        "db_path": str(tmp_path / "db" / "s.db"),
+        "clips_dir": str(tmp_path / "clips"),
+        "retention_days": 7,
+    }
+    if blur is not None:  # omitted -> the config default applies
+        storage["blur_faces"] = blur
     return {
         "cameras": [
             {"id": "demo", "source": str(video), "zones": zones if zones is not None else [SHELF]}
         ],
-        "storage": {
-            "db_path": str(tmp_path / "db" / "s.db"),
-            "clips_dir": str(tmp_path / "clips"),
-            "retention_days": 7,
-        },
+        "storage": storage,
     }
 
 
-def write_config(tmp_path: Path, video: Path, zones: list[dict] | None = None) -> Path:
+def write_config(
+    tmp_path: Path, video: Path, zones: list[dict] | None = None, blur: bool | None = None
+) -> Path:
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(make_config_dict(tmp_path, video, zones)), encoding="utf-8")
+    data = make_config_dict(tmp_path, video, zones, blur)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
 
 
@@ -195,7 +203,7 @@ def test_snapshot_is_blurred_annotated_frame_and_notifier_closed(tmp_path: Path)
     noise = _noise()
     video = tmp_path / "noisy.mp4"
     write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=noise)
-    config = load_config(write_config(tmp_path, video))
+    config = load_config(write_config(tmp_path, video, blur=True))
 
     notifier = CaptureNotifier()
     Pipeline(config, "demo", estimator=ScriptedEstimator(0.5), notifier=notifier).run()
@@ -220,7 +228,7 @@ def test_clip_faces_blurred_from_first_frame(tmp_path: Path) -> None:
     ok, ref = cap.read()
     cap.release()
     assert ok
-    config = load_config(write_config(tmp_path, video))
+    config = load_config(write_config(tmp_path, video, blur=True))
     Pipeline(config, "demo", estimator=ScriptedEstimator(0.5)).run()
     clip = clip_files(config)[0]
     cap = cv2.VideoCapture(str(clip))
@@ -239,7 +247,7 @@ def test_partial_pose_is_blurred_but_not_tracked(tmp_path: Path) -> None:
     noise = _noise()
     video = tmp_path / "noisy.mp4"
     write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=noise)
-    config = load_config(write_config(tmp_path, video))
+    config = load_config(write_config(tmp_path, video, blur=True))
     head_scores = np.zeros(17)
     head_scores[:3] = 0.9
     head = make_pose(scores=head_scores, offset=(-400, 0), bbox=np.array([628, 180, 652, 210]))
@@ -520,3 +528,22 @@ def test_eval_theft_video_counts_one_prediction(
     ]
     theft = dict(zip(rows[0], rows[2], strict=True))
     assert (theft["preds"], theft["TP"], theft["FP"], theft["FN"]) == ("1", "1", "0", "0")
+
+
+def test_faces_not_blurred_by_default(tmp_path: Path) -> None:
+    video = tmp_path / "noisy.mp4"
+    write_video(video, seconds=2.5, size=(BIG_W, BIG_H), image=_noise())
+    cap = cv2.VideoCapture(str(video))
+    ok, ref = cap.read()
+    cap.release()
+    assert ok
+    config = load_config(write_config(tmp_path, video))
+    assert config.storage.blur_faces is False
+    Pipeline(config, "demo", estimator=ScriptedEstimator(0.5)).run()
+    cap = cv2.VideoCapture(str(clip_files(config)[0]))
+    ok, first = cap.read()
+    cap.release()
+    assert ok
+    face_ref = ref[160:235, 600:680].astype(float)
+    face_clip = first[160:235, 600:680].astype(float)
+    assert face_clip.std() > face_ref.std() / 2

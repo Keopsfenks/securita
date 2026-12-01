@@ -14,6 +14,7 @@ def test_example_config_loads() -> None:
     assert cfg.rules.torso_dwell_s == 0.5
     assert cfg.storage.retention_days == 7
     assert cfg.web.host == "127.0.0.1"
+    assert cfg.storage.blur_faces is False
 
 
 def test_polygon_needs_three_points() -> None:
