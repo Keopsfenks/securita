@@ -13,6 +13,10 @@ Tam dokümantasyon (İngilizce): [README.md](README.md)
 - Yerel web paneliyle uyarılar "gerçek / yanlış alarm" olarak etiketlenir.
 - Yüz tanıma yoktur. Kayıtlar varsayılan olarak 7 gün sonra silinir; `securita run` bunu başlangıçta ve çalışırken saatte bir (`storage.purge_interval_s`) uygular.
 
+## Eşya tutma
+
+Securita, bir bileğin raf bölgesine uzanmasından sonra kişinin ürün alıp almadığını tahmin eder. Model eğitimi ve nesne modeli yoktur; ürünün türü önemsizdir. El girişinin etrafındaki raf yaması, uzanmadan önce ve sonra karşılaştırılır (yama boyutu `rules.item_patch_scale` ile gövde yüksekliğine göre belirlenir). Yama kapanmadığında `rules.item_settle_s` (varsayılan 2,0 sn) içinde okunur. Okuma belirsizse kişi "tutuyor" sayılır. Kasa ziyareti tutulan eşyayı temizler. Gizleme uyarısı yalnızca eşya tutulurken üretilir (`rules.require_item_for_concealment`); eşyayı çıkıştan önce rafa geri koymak çıkış uyarısını engeller. Sistem sabit kamera ve sabit ışık gerektirir; küçük ürünler yalnızca uzanma sinyaline düşebilir, başka bir yere konan ürün alma gibi okunur ve aynı rafta iki kişi varsa eylem yanlış kişiye atfedilebilir. Özellik `rules.item_detection: false` ile kapatılır; iki ayarı aynı kayıtlarda `securita eval` ile karşılaştırabilirsiniz (ayrıntılar İngilizce README'nin Evaluation bölümünde).
+
 ## Hızlı başlangıç
 
 ```bash

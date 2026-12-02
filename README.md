@@ -10,6 +10,7 @@ Securita does not decide anything. It watches a camera, turns people into skelet
 
 - Reads a video file, webcam or RTSP stream (reconnects when RTSP drops) and estimates a 17-keypoint (COCO) skeleton per person.
 - Tracks people across frames and tests their hands, torso and feet against polygon zones you draw: shelf, checkout, exit.
+- Estimates whether a tracked person is holding an item taken from a shelf, by comparing a patch of the shelf before and after a reach. There is no object model: it does not know what the item is, only that the shelf changed.
 - Scores a short sequence of behaviors and raises an alert worded "suspicious behavior - review".
 - Saves a clip (5 s before and after, skeleton overlay, optional face blurring), stores the alert in SQLite, and optionally sends a Telegram message.
 - Serves a local review panel where a reviewer plays the clip and marks it as a true or false positive.
@@ -35,8 +36,11 @@ flowchart LR
     S["Source<br/>file / webcam / RTSP"] --> P["Pose<br/>RTMPose via rtmlib + ONNX Runtime"]
     P --> T["Tracker<br/>greedy IoU (PersonTracker)"]
     T --> Z["Zones<br/>shelf / checkout / exit polygons"]
-    Z --> E["Event extractor<br/>per-track time series"]
-    E --> R["Rule engine<br/>score + cooldown"]
+    Z --> I["Item tracker<br/>shelf patch before / after"]
+    I --> E["Event extractor<br/>per-track time series"]
+    Z --> E
+    I -. "holding" .-> R["Rule engine<br/>score + cooldown"]
+    E --> R
     R --> A[Alert]
     A --> C["Clip<br/>skeleton overlay, optional face blur"]
     A --> D[(SQLite)]
@@ -52,6 +56,8 @@ flowchart LR
   - Checkout visit: the person stays 3.0 s in a checkout zone.
   - Exit: the person enters an exit zone.
   - Loitering: more than 60 s in the same shelf zone.
+  - A concealment only counts while the person holds an item (`rules.require_item_for_concealment`, see below).
+- **Item holding:** there is no object model and no training; the check is type-agnostic. When a wrist enters a shelf zone, a square patch is placed around the entry point, sized from the person's torso height (`rules.item_patch_scale`, at least 16 px), and its baseline is the newest recent raw frame in which no person's box covered it. After the wrist leaves, the patch is read as soon as no person box covers it, at most `rules.item_settle_s` (2.0 s by default) later, and compared with the baseline: a difference of at least `rules.item_change_threshold` is a `TAKE`, and a restored shelf is a `PUT_BACK`. If the patch stays covered until the deadline, or there was no clear baseline, the read is ambiguous and the person counts as holding (reach-only fallback). Checkout clears the holding state. Putting an item back before exit prevents the exit `high` alert. Holding state expires after `rules.track_ttl_s` without the person. The skeleton label reads `#<id> holding` in orange; `rules.item_debug_overlay: true` also boxes the patches (orange when changed, gray otherwise). With `rules.item_detection: false` the feature is off and behavior is as before.
 - **Scoring:** each component flag counts once: concealment +0.5, exit without checkout after concealment +0.5, loitering +0.2. Score >= 0.5 raises a `medium` alert and >= 0.9 upgrades it to `high`. There is a 10 s cooldown per track between new alerts. Exit-without-checkout only makes sense when shelf, checkout and exit are visible in the same camera.
 - **Incidents:** an episode runs from a concealment until the person exits or visits the checkout; a later concealment starts a new episode (never within the cooldown of the last alert). The `high` alert raised when the person exits is an *upgrade* of that episode's alert, however long they browsed in between: it updates the same row (one incident, one panel entry, counted once by `securita eval`) and Telegram sends a second message for it.
 - **Clips:** the first codec your OpenCV build can open wins: H.264 (`avc1`, `.mp4`), then VP8 (`VP80`, `.webm`), then `mp4v` (`.mp4`, which browsers often cannot play; the panel then offers a download link). H.264 is skipped for odd frame sizes. If an incident is upgraded while its clip is still recording, the clip is extended to 5 s after the exit; if the clip has already closed, a second *upgrade clip* is saved and shown on the alert page.
@@ -111,6 +117,12 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 | `rules.alert_threshold` / `high_threshold` | 0.5 / 0.9 | `medium` / `high` levels |
 | `rules.cooldown_s` | 10.0 | Minimum seconds between new alerts (and new episodes) per track |
 | `rules.tracker_max_gap_s` | 1.5 | Seconds a track may go unmatched before it is dropped |
+| `rules.item_detection` | `true` | Estimate whether a person holds an item (shelf-patch check); `false` turns the feature off |
+| `rules.require_item_for_concealment` | `true` | Count a concealment only while the person holds an item |
+| `rules.item_patch_scale` | 0.35 | Shelf patch side as a fraction of the person's torso height (at least 16 px) |
+| `rules.item_change_threshold` | 12.0 | Mean pixel difference (0-255, after blur and mean removal) that counts as a changed shelf |
+| `rules.item_settle_s` | 2.0 | Longest wait for an uncovered shelf patch; past it the read is ambiguous (counts as holding) |
+| `rules.item_debug_overlay` | `false` | Draw the item patches on the annotated frames (clips, `--show`) |
 | `pose.mode` / `pose.device` | `balanced` / `cpu` | Model size; `cpu` or `cuda` |
 | `storage.db_path` / `clips_dir` | `data/securita.db` / `clips` | Where alerts and clips go |
 | `storage.retention_days` | 7 | Automatic deletion age (alerts, their clips, and orphaned clip files) |
@@ -133,6 +145,8 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 |---|---|---|---|---|---|---|---|---|---|
 | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
+**Item detection on/off.** To measure what holding detection changes, evaluate the same labels with two configs that differ only in `rules.item_detection`: `true` (default) and `false`, which turns the item check off so every concealment counts as before. Compare the two tables on precision, recall and FA/h. For example, copy `config/mystore.yaml` to `config/mystore-noitems.yaml`, set `rules.item_detection: false` in the copy, and run both commands in [Reproduce](#evaluation). Results are not measured yet.
+
 **Speed.** Pose estimation plus tracking, measured by `securita bench`.
 
 | mode | device | frames | mean_fps |
@@ -144,6 +158,7 @@ YAML, validated at load. See [config/example.yaml](config/example.yaml) (local) 
 
 ```bash
 uv run securita eval  --labels path/to/labels --config config/mystore.yaml
+uv run securita eval  --labels path/to/labels --config config/mystore-noitems.yaml   # rules.item_detection: false
 uv run securita bench --video path/to/clip.mp4 --modes lightweight,balanced --devices cpu
 ```
 
@@ -153,6 +168,7 @@ uv run securita bench --video path/to/clip.mp4 --modes lightweight,balanced --de
 - **Human review only.** An alert means "look at this clip". Never treat it as evidence, and never confront, detain or accuse anyone because of an alert. Do not wire it to any automatic action.
 - **No face recognition, no identity matching.** Face blurring is off by default; set `storage.blur_faces: true` for any real deployment, especially a store with customers. When on, faces are blurred in saved clips and Telegram frames; blurring relies on the pose model finding the person (any keypoint at score >= 0.1) and can miss a face it does not detect.
 - **Rules, not a learned model.** Thresholds are untuned defaults until you evaluate on your own labeled footage.
+- **Holding is inferred from shelf pixels, not seen.** It needs a fixed camera and stable lighting: a moved camera or a change of light on the shelf reads as a take or a put-back. Tiny items may not change the patch enough, so the person falls back to reach-only (counted as holding). Placing an item somewhere else reads as a take, and two people at one shelf can be mis-attributed. Ambiguous reads count as holding, so an occluded shelf can keep someone marked as holding.
 - **Legal duties are yours.** In Turkey, KVKK requires a privacy notice (aydinlatma) for people being recorded; in the EU, GDPR applies similarly (lawful basis, transparency, data minimization, and a data protection impact assessment where required). Get the store owner's written consent, post visible signage, keep footage local, set the shortest retention that works (default 7 days, enforced by `securita run` at start and every `storage.purge_interval_s`, and by `securita purge`), and never commit footage, clips or databases (`data/`, `clips/` and `*.db` are git-ignored). This is not legal advice.
 - **The web panel has no authentication and no CSRF protection.** It is safe only on the default `127.0.0.1`. Do not bind it to other interfaces or expose it on a network without your own authenticated reverse proxy in front. The Docker setup publishes it on `127.0.0.1` only.
 - **The panel loads HTMX from a CDN** (unpkg.com), so in-place review buttons need internet access. Without it the panel degrades: lists and clips work, and feedback is still saved by a plain form post, but the browser then shows only the small result fragment (go back to continue). Vendoring HTMX locally is left to the operator.
