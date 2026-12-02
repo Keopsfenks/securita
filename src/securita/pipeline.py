@@ -16,15 +16,16 @@ import numpy as np
 from securita.clips import ClipRecorder
 from securita.config import AppConfig
 from securita.events import EventExtractor
+from securita.items import ItemTracker
 from securita.notify import Notifier
-from securita.overlay import draw_skeleton, draw_zones
+from securita.overlay import draw_item_spots, draw_skeleton, draw_zones
 from securita.pose import PoseEstimator, RtmlibPoseEstimator, trackable
 from securita.privacy import blur_faces
 from securita.rules import RuleEngine
 from securita.sources import FrameSource, open_source
 from securita.store import AlertStore
 from securita.tracking import PersonTracker
-from securita.types import Alert
+from securita.types import Alert, Event, EventType
 from securita.zones import ZoneMap
 
 log = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ class Pipeline:
             zone_map.has_kind("checkout") and zone_map.has_kind("exit"),
         )
         tracker = PersonTracker(max_gap_s=config.rules.tracker_max_gap_s)
+        items = ItemTracker(zone_map, config.rules) if config.rules.item_detection else None
         pre_s, post_s = storage.clip_pre_s, storage.clip_post_s
 
         source: FrameSource | None = None
@@ -106,11 +108,24 @@ class Pipeline:
                 tracked = [p for p in poses if trackable(p, config.rules.kp_min_score)]
                 people = tracker.update(tracked, frame.t)
                 alerts: list[Alert] = []
-                for event in extractor.update(people, frame.t):
-                    alert = rules.process(event)
+                events: list[Event] = []
+                if items is not None:
+                    # Raw frame: the item check must not see blur or overlays.
+                    events += items.update(frame.image, people, frame.t)
+                events += extractor.update(people, frame.t)
+                for event in events:
+                    holding = True
+                    if items is not None:
+                        if event.type == EventType.CHECKOUT_VISIT:
+                            items.clear(event.track_id)
+                        holding = items.holding(event.track_id)
+                    alert = rules.process(event, holding=holding)
                     if alert is not None:
                         alerts.append(alert)
-                for tid in rules.expire(frame.t, {p.track_id for p in people}):
+                dropped = rules.expire(frame.t, {p.track_id for p in people})
+                if items is not None:
+                    items.drop(dropped)
+                for tid in dropped:
                     last_alert_t.pop(tid, None)
                     for key in [k for k in incidents if k[0] == tid]:
                         del incidents[key]
@@ -123,7 +138,11 @@ class Pipeline:
                 annotated = draw_zones(annotated, zone_map)
                 highlight = {t for t, at in last_alert_t.items() if frame.t - at <= post_s}
                 highlight |= {a.track_id for a in alerts}
-                annotated = draw_skeleton(annotated, people, frozenset(highlight))
+                holders = items.holders() if items is not None else frozenset()
+                annotated = draw_skeleton(annotated, people, frozenset(highlight), holders)
+                if items is not None and config.rules.item_debug_overlay:
+                    for person in people:
+                        annotated = draw_item_spots(annotated, items.spots(person.track_id))
 
                 if recorder is not None:
                     try:

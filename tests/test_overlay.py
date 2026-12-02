@@ -1,7 +1,8 @@
 import numpy as np
 
 from securita.config import ZoneConfig
-from securita.overlay import draw_skeleton, draw_zones
+from securita.items import Spot
+from securita.overlay import draw_item_spots, draw_skeleton, draw_zones
 from securita.types import TrackedPerson
 from securita.zones import ZoneMap
 from tests.synthetic import make_pose
@@ -94,3 +95,30 @@ def test_draw_zones_empty_map_returns_equal_image() -> None:
     out = draw_zones(image, ZoneMap([]))
     assert np.array_equal(out, image)
     assert out is not image
+
+
+ORANGE = (0, 165, 255)
+GRAY = (160, 160, 160)
+
+
+def test_holding_label_drawn_orange() -> None:
+    image = _blank()
+    people = [TrackedPerson(track_id=1, pose=make_pose())]
+    plain = draw_skeleton(image, people)
+    held = draw_skeleton(image, people, holding=frozenset({1}))
+    assert not np.all(plain == ORANGE, axis=2).any()
+    assert np.all(held == ORANGE, axis=2).any()
+    # The skeleton itself keeps its normal green.
+    assert np.all(held == (0, 255, 0), axis=2).any()
+
+
+def test_draw_item_spots_colors_missing_orange_else_gray() -> None:
+    image = _blank()
+    original = image.copy()
+    out = draw_item_spots(
+        image, [Spot((100, 100, 150, 150), True), Spot((300, 100, 350, 150), False)]
+    )
+    assert np.array_equal(image, original)
+    assert tuple(out[100, 120]) == ORANGE
+    assert tuple(out[100, 320]) == GRAY
+    assert draw_item_spots(image, []) is not image

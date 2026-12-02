@@ -93,8 +93,17 @@ def write_video(
     writer.release()
 
 
+# Legacy scripted scenes conceal empty-handed on a blank video: they run with item
+# detection off so they keep asserting the pre-item-holder behaviour.
+NO_ITEMS: dict = {"item_detection": False}
+
+
 def make_config_dict(
-    tmp_path: Path, video: Path, zones: list[dict] | None = None, blur: bool | None = None
+    tmp_path: Path,
+    video: Path,
+    zones: list[dict] | None = None,
+    blur: bool | None = None,
+    rules: dict | None = NO_ITEMS,
 ) -> dict:
     storage: dict = {
         "db_path": str(tmp_path / "db" / "s.db"),
@@ -108,14 +117,19 @@ def make_config_dict(
             {"id": "demo", "source": str(video), "zones": zones if zones is not None else [SHELF]}
         ],
         "storage": storage,
+        "rules": dict(rules or {}),
     }
 
 
 def write_config(
-    tmp_path: Path, video: Path, zones: list[dict] | None = None, blur: bool | None = None
+    tmp_path: Path,
+    video: Path,
+    zones: list[dict] | None = None,
+    blur: bool | None = None,
+    rules: dict | None = NO_ITEMS,
 ) -> Path:
     path = tmp_path / "config.yaml"
-    data = make_config_dict(tmp_path, video, zones, blur)
+    data = make_config_dict(tmp_path, video, zones, blur, rules)
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
 
@@ -547,3 +561,131 @@ def test_faces_not_blurred_by_default(tmp_path: Path) -> None:
     face_ref = ref[160:235, 600:680].astype(float)
     face_clip = first[160:235, 600:680].astype(float)
     assert face_clip.std() > face_ref.std() / 2
+
+
+# -- item holder: concealment only counts while an item is held ----------------
+
+IW, IH = 640, 480
+ITEM_SHELF = _zone("shelf-a", "shelf", 200, 100, 600, 400)
+ITEM_ZONES = [ITEM_SHELF, CHECKOUT, EXIT]
+SPOT = (400.0, 250.0)
+AWAY_BOX = np.array([440.0, 180.0, 640.0, 610.0])  # clear of the spot box (376..425)
+REACH_BOX = np.array([380.0, 200.0, 640.0, 610.0])  # covers it; IoU with AWAY_BOX keeps the track
+
+
+def _shelf_image() -> np.ndarray:
+    rng = np.random.default_rng(7)
+    small = rng.integers(30, 200, size=(IH // 8, IW // 8), dtype=np.uint8)
+    gray = cv2.resize(small, (IW, IH), interpolation=cv2.INTER_NEAREST)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def _taken_image() -> np.ndarray:
+    out = _shelf_image()
+    out[230:270, 380:420] = 0  # the item (40x40) is gone from the shelf
+    return out
+
+
+def write_shelf_video(path: Path, seconds: float, taken: list[tuple[float, float]]) -> None:
+    """Noisy shelf video; the spot reads 'taken' inside each ``(from, to)`` window."""
+    shelf, gone = _shelf_image(), _taken_image()
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), float(FPS), (IW, IH))
+    assert writer.isOpened()
+    for i in range(int(round(seconds * FPS))):
+        t = i / FPS
+        writer.write(gone if any(a - 1e-9 <= t < b - 1e-9 for a, b in taken) else shelf)
+    writer.release()
+
+
+class ItemEstimator:
+    """Reaches into the shelf at each time in ``reaches``, optionally conceals, then walks out.
+
+    A reach lasts 0.3 s (hand in the shelf, body box over the spot). ``conceal_t`` is the
+    start of a 1 s torso touch; ``walk_t`` the start of the walk into the exit zone.
+    """
+
+    def __init__(self, reaches: list[float], conceal_t: float | None, walk_t: float) -> None:
+        self.reaches = reaches
+        self.conceal_t = conceal_t
+        self.walk_t = walk_t
+        self.n = 0
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        t = self.n / FPS
+        self.n += 1
+        if any(r - 1e-9 <= t <= r + 0.2 + 1e-9 for r in self.reaches):
+            return [make_pose(kp={L_WRIST: SPOT}, bbox=REACH_BOX)]
+        c = self.conceal_t
+        if c is not None and c - 1e-9 <= t <= c + 1.0 + 1e-9:
+            return [make_pose(kp={L_WRIST: TORSO_WRIST}, bbox=AWAY_BOX)]
+        if t >= self.walk_t:
+            dx = min(500.0, (t - self.walk_t) * 250.0)
+            return [make_pose(bbox=AWAY_BOX, offset=(dx, 0.0))]
+        return [make_pose(bbox=AWAY_BOX)]
+
+
+def _item_run(
+    tmp_path: Path,
+    *,
+    reaches: list[float],
+    conceal_t: float | None,
+    taken: list[tuple[float, float]],
+    rules: dict | None = None,
+    seconds: float = 9.0,
+) -> tuple[AppConfig, list[tuple[Alert, Path | None, bool]]]:
+    video = tmp_path / "shelf.mp4"
+    write_shelf_video(video, seconds, taken)
+    config = load_config(write_config(tmp_path, video, ITEM_ZONES, rules=rules or {}))
+    seen: list[tuple[Alert, Path | None, bool]] = []
+    Pipeline(config, "demo", estimator=ItemEstimator(reaches, conceal_t, 4.0)).run(
+        on_alert=lambda a, p, up: seen.append((a, p, up))
+    )
+    return config, seen
+
+
+def test_take_conceal_exit_is_high_incident(tmp_path: Path) -> None:
+    config, seen = _item_run(tmp_path, reaches=[0.5], conceal_t=0.8, taken=[(0.8, 99.0)])
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    with AlertStore(Path(config.storage.db_path)) as store:
+        rows = store.list()
+    assert len(rows) == 1
+    assert rows[0].level == AlertLevel.HIGH
+    assert "take" in rows[0].reasons and "concealment" in rows[0].reasons
+
+
+def test_take_put_back_exit_no_alert(tmp_path: Path) -> None:
+    # Taken at the first reach; the second reach restores the shelf, then the walk out.
+    _, seen = _item_run(tmp_path, reaches=[0.5, 1.5], conceal_t=None, taken=[(0.8, 1.8)])
+    assert seen == []
+
+
+def test_empty_handed_conceal_no_alert(tmp_path: Path) -> None:
+    config, seen = _item_run(tmp_path, reaches=[0.5], conceal_t=0.8, taken=[])
+    assert seen == []
+    with AlertStore(Path(config.storage.db_path)) as store:
+        assert store.list() == []
+
+
+def test_item_detection_off_matches_previous_behavior(tmp_path: Path) -> None:
+    _, seen = _item_run(
+        tmp_path, reaches=[0.5], conceal_t=0.8, taken=[], rules={"item_detection": False}
+    )
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    assert seen[0][0].reasons == (EventType.CONCEALMENT,)
+
+
+def test_item_debug_overlay_does_not_change_alerts(tmp_path: Path) -> None:
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[(0.8, 99.0)],
+        rules={"item_debug_overlay": True},
+    )
+    assert [a.level for a, _, _ in seen] == [AlertLevel.MEDIUM, AlertLevel.HIGH]

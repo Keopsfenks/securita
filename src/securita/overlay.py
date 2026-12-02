@@ -5,6 +5,7 @@ from collections.abc import Iterable
 import cv2
 import numpy as np
 
+from securita.items import Spot
 from securita.types import TrackedPerson
 from securita.zones import ZoneMap
 
@@ -13,6 +14,8 @@ RED = (0, 0, 255)
 GREEN = (0, 255, 0)
 BLUE = (255, 0, 0)
 YELLOW = (0, 255, 255)
+ORANGE = (0, 165, 255)
+GRAY = (160, 160, 160)
 ZONE_COLORS = {"shelf": BLUE, "checkout": GREEN, "exit": YELLOW}
 FILL_ALPHA = 0.3
 
@@ -41,11 +44,13 @@ def draw_skeleton(
     image: np.ndarray,
     people: Iterable[TrackedPerson],
     highlight: set[int] | frozenset[int] = frozenset(),
+    holding: frozenset[int] = frozenset(),
 ) -> np.ndarray:
     """Return a copy of ``image`` with each person's skeleton and ``#id`` label drawn.
 
     Highlighted track ids are drawn red, all others green. A limb is drawn only when both
     endpoints meet ``MIN_SCORE``; visible keypoints are drawn as small filled circles.
+    Tracks in ``holding`` get `` holding`` appended to the label, drawn orange.
     People with no visible keypoints are skipped entirely.
     """
     out = image.copy()
@@ -62,16 +67,26 @@ def draw_skeleton(
         for idx in np.flatnonzero(visible):
             cv2.circle(out, tuple(pts[idx]), 3, color, -1, cv2.LINE_AA)
         x0, y0 = int(pose.bbox[0]), int(pose.bbox[1])
+        held = person.track_id in holding
         cv2.putText(
             out,
-            f"#{person.track_id}",
+            f"#{person.track_id} holding" if held else f"#{person.track_id}",
             (x0, max(12, y0 - 5)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
-            color,
+            ORANGE if held else color,
             1,
             cv2.LINE_AA,
         )
+    return out
+
+
+def draw_item_spots(image: np.ndarray, spots: Iterable[Spot]) -> np.ndarray:
+    """Return a copy of ``image`` with each item spot boxed: orange if missing, else gray."""
+    out = image.copy()
+    for spot in spots:
+        x0, y0, x1, y1 = spot.box
+        cv2.rectangle(out, (x0, y0), (x1, y1), ORANGE if spot.missing else GRAY, 1)
     return out
 
 
