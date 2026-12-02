@@ -33,6 +33,7 @@ from securita.zones import (
 _MIN_SIDE = 16
 _BUFFER_MIN_S = 2.0
 _BBOX_TORSO_FRAC = 0.3
+_BOX_PAD = 8  # px added around person boxes for overlap tests (arm / box lag)
 
 Box = tuple[int, int, int, int]
 FBox = tuple[float, float, float, float]
@@ -79,8 +80,10 @@ class _Buffered:
 
 
 def _overlaps(a: Box, b: FBox) -> bool:
-    """Axis-aligned overlap with positive area."""
-    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+    """Overlap with positive area between spot ``a`` and person box ``b`` padded by 8 px."""
+    bx0, by0 = b[0] - _BOX_PAD, b[1] - _BOX_PAD
+    bx1, by1 = b[2] + _BOX_PAD, b[3] + _BOX_PAD
+    return min(a[2], bx1) > max(a[0], bx0) and min(a[3], by1) > max(a[1], by0)
 
 
 def _midpoint(pose: PersonPose, idxs: tuple[int, int], min_score: float) -> np.ndarray | None:
@@ -135,13 +138,19 @@ class ItemTracker:
     def clear(self, track_id: int) -> None:
         """Checkout: items are considered paid.
 
-        Missing spots are removed (with any pending check), so a later reach to the
-        same, still-empty place gets a fresh baseline instead of reading as a take.
+        Missing, fallback and baseline-less spots are removed (with any pending
+        check), so a later reach to the same, still-empty place gets a fresh baseline
+        instead of reading as a take against a stale full-shelf baseline.
         """
         track = self._tracks.get(track_id)
         if track is None:
             return
-        for sid in [sid for sid, s in track.spots.items() if s.missing]:
+        stale = [
+            sid
+            for sid, s in track.spots.items()
+            if s.missing or sid in track.fallback or s.baseline is None
+        ]
+        for sid in stale:
             del track.spots[sid]
             self._checks.pop(sid, None)
         track.wrist_spot = {k: v for k, v in track.wrist_spot.items() if v in track.spots}
@@ -190,7 +199,8 @@ class ItemTracker:
             elif was_in and not inside:
                 assert track is not None
                 sid = track.wrist_spot.pop(kp)
-                if sid in track.spots:
+                # Read the spot only once no wrist of this person is still in it.
+                if sid in track.spots and sid not in track.wrist_spot.values():
                     self._checks[sid] = _Check(tid, sid, t + self._rules.item_settle_s)
 
     def _spot_for(
@@ -206,6 +216,8 @@ class ItemTracker:
         cy = min(max(pt[1], 0.0), h - 1.0)
         for spot in track.spots.values():
             if np.hypot(cx - spot.center[0], cy - spot.center[1]) < spot.side / 2:
+                if spot.baseline is None:
+                    spot.baseline = self._baseline(spot.box, t)
                 return spot
         torso = _torso_height(pose, self._rules.kp_min_score)
         side = max(_MIN_SIDE, round(self._rules.item_patch_scale * torso))
@@ -235,7 +247,7 @@ class ItemTracker:
         for sid, check in list(self._checks.items()):
             track = self._tracks.get(check.track_id)
             spot = track.spots.get(sid) if track is not None else None
-            if track is None or spot is None:
+            if track is None or spot is None or sid in track.wrist_spot.values():
                 del self._checks[sid]
                 continue
             if spot.baseline is None:

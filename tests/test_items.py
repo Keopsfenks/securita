@@ -366,3 +366,53 @@ def test_reentry_cancels_pending_check() -> None:
     assert sc.steps(25, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)]) == []
     assert sc.steps(3, SHELF_IMG, [person()]) == []
     assert not sc.tracker.holding(1)
+
+
+def test_two_wrists_same_spot_wait_for_both() -> None:
+    sc = Scene()
+    both = {9: SPOT}
+    sc.steps(3, SHELF_IMG, [person()])
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX, kp=both)])
+    # Left wrist leaves; right wrist lingers in the spot for 3 s (> item_settle_s).
+    assert sc.steps(30, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)]) == []
+    assert not sc.tracker.holding(1)
+    assert len(sc.tracker.spots(1)) == 1
+    # The real outcome is decided once the second wrist leaves.
+    evs = sc.steps(3, TAKEN_IMG, [person()])
+    assert kinds(sc.events) == [(EventType.TAKE, "shelf_change")]
+    assert kinds(evs) == [(EventType.TAKE, "shelf_change")]
+
+
+def test_clear_drops_fallback_spot_baseline() -> None:
+    sc = Scene()
+    sc.steps(3, SHELF_IMG, [person()])
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    sc.steps(25, TAKEN_IMG, [person(box=REACH_BOX)])  # item taken, read ambiguous
+    assert kinds(sc.events) == [(EventType.TAKE, "reach_only")]
+    sc.tracker.clear(1)
+    # After paying, a reach to the same (still empty) spot is not a take.
+    assert reach(sc, before=TAKEN_IMG, after=TAKEN_IMG) == []
+    assert not sc.tracker.holding(1)
+
+
+def test_reused_spot_without_baseline_gets_one() -> None:
+    sc = Scene()
+    sc.steps(3, SHELF_IMG, [person(box=REACH_BOX)])  # occluded before entry
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    sc.steps(3, SHELF_IMG, [person()])
+    assert kinds(sc.events) == [(EventType.TAKE, "reach_only")]
+    # Later reach with a clear view before entry and no change: clean read.
+    evs = reach(sc)
+    assert kinds(evs) == [(EventType.PUT_BACK, "")]
+    assert not sc.tracker.holding(1)
+    assert len(sc.tracker.spots(1)) == 1
+
+
+def test_box_within_pad_counts_as_occluding() -> None:
+    sc = Scene()
+    near = (430.0, 280.0, 640.0, 480.0)  # 5 px right of the spot box (x1 = 425)
+    sc.steps(3, SHELF_IMG, [person()])
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    assert sc.steps(10, TAKEN_IMG, [person(box=near)]) == []
+    evs = sc.step(TAKEN_IMG, [person()])
+    assert kinds(evs) == [(EventType.TAKE, "shelf_change")]
