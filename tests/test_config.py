@@ -3,9 +3,22 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from securita.config import AppConfig, ZoneConfig, load_config
+from securita.config import AppConfig, RuleConfig, ZoneConfig, load_config
+from securita.types import EventType
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_item_defaults() -> None:
+    r = RuleConfig()
+    assert r.item_detection is True
+    assert r.require_item_for_concealment is True
+    assert r.item_patch_scale == 0.35
+    assert r.item_change_threshold == 12.0
+    assert r.item_settle_s == 2.0
+    assert r.item_debug_overlay is False
+    assert EventType("take") is EventType.TAKE
+    assert EventType("put_back") is EventType.PUT_BACK
 
 
 def test_example_config_loads() -> None:

@@ -42,6 +42,12 @@ class RuleConfig(BaseModel):
     high_threshold: float = 0.9
     cooldown_s: float = 10.0
     tracker_max_gap_s: float = 1.5  # a track unmatched for longer than this is dropped
+    item_detection: bool = True  # detect whether a person is holding an item
+    require_item_for_concealment: bool = True  # concealment only counts while holding an item
+    item_patch_scale: float = 0.35  # hand-patch size as a fraction of the frame
+    item_change_threshold: float = 12.0  # pixel-difference level that counts as a change
+    item_settle_s: float = 2.0  # seconds a change must persist before it is accepted
+    item_debug_overlay: bool = False  # draw item-detection debug info on frames
 
 
 class PoseConfig(BaseModel):

@@ -36,6 +36,8 @@ class EventType(StrEnum):
     CHECKOUT_VISIT = "checkout_visit"
     EXIT = "exit"
     LOITERING = "loitering"
+    TAKE = "take"  # a person takes an item off a shelf
+    PUT_BACK = "put_back"  # a person returns an item to a shelf
 
 
 @dataclass(frozen=True)
