@@ -854,7 +854,10 @@ def test_conceal_then_late_clean_take_read_alerts(tmp_path: Path) -> None:
     assert seen[0][0].t == pytest.approx(1.3, abs=0.05)
 
 
-def test_conceal_then_late_clean_read_no_change_no_alert(tmp_path: Path) -> None:
+def test_conceal_then_late_clean_read_no_change_no_alert(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="securita.pipeline")
     _, seen = _item_run(
         tmp_path,
         reaches=[0.5],
@@ -863,6 +866,12 @@ def test_conceal_then_late_clean_read_no_change_no_alert(tmp_path: Path) -> None
         estimator=CoveredSpotEstimator(covered_until=2.0),
     )
     assert seen == []
+    suppressed = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("concealment suppressed")
+    ]
+    assert suppressed == ["concealment suppressed (no held item) track=1 t=1.3"]
 
 
 class LingeringWristEstimator(ItemEstimator):
@@ -885,8 +894,8 @@ def test_parked_concealment_released_after_max_wait(tmp_path: Path) -> None:
         reaches=[0.5],
         conceal_t=0.8,
         taken=[],
-        estimator=LingeringWristEstimator([0.5], 0.8, 6.0),
-        seconds=11.0,
+        estimator=LingeringWristEstimator([0.5], 0.8, 5.5),
+        seconds=6.0,
     )
     assert [a.level for a, _, _ in seen][:1] == [AlertLevel.MEDIUM]
     assert seen[0][0].t == pytest.approx(1.3, abs=0.05)
