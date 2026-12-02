@@ -126,6 +126,17 @@ class ItemTracker:
         track = self._tracks.get(track_id)
         return track is not None and track.holding()
 
+    def pending(self, track_id: int) -> bool:
+        """True while a shelf read for this track is unresolved.
+
+        That is: a check is scheduled for one of its spots, or one of its wrists is
+        still inside a spot (the read will be scheduled when it leaves).
+        """
+        track = self._tracks.get(track_id)
+        if track is not None and track.wrist_spot:
+            return True
+        return any(c.track_id == track_id for c in self._checks.values())
+
     def holders(self) -> frozenset[int]:
         return frozenset(tid for tid, tr in self._tracks.items() if tr.holding())
 

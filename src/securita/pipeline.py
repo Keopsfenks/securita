@@ -3,11 +3,15 @@
 Incidents are linked by rule-engine episode, not by time: a HIGH alert flagged
 ``is_upgrade`` whose ``(track_id, episode)`` already produced an incident updates that
 incident (same DB row, extended or second clip); every other alert is a new incident.
+
+With item detection, a CONCEALMENT that arrives while the person's shelf read is still
+pending is parked and replayed (with its original time) once the read resolves, at most
+``item_settle_s + 1`` s later; events of that track queue behind it to keep their order.
 """
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import cv2
@@ -44,6 +48,50 @@ def incident_key(alert: Alert) -> IncidentKey:
 def is_incident_upgrade(alert: Alert, incidents: dict[IncidentKey, int | bool]) -> bool:
     """True if ``alert`` upgrades an incident already recorded in ``incidents``."""
     return alert.is_upgrade and incident_key(alert) in incidents
+
+
+class _ParkedEvents:
+    """Per-track queues of events waiting for a pending shelf read (park and replay)."""
+
+    def __init__(self, items: ItemTracker, max_wait_s: float) -> None:
+        self._items = items
+        self._max_wait_s = max_wait_s
+        self._queues: dict[int, list[tuple[Event, float]]] = {}  # tid -> [(event, parked t)]
+
+    def should_park(self, event: Event, require_item: bool) -> bool:
+        tid = event.track_id
+        if tid in self._queues:
+            return True  # keep this track's events in order behind the parked one
+        return (
+            require_item
+            and event.type == EventType.CONCEALMENT
+            and not self._items.holding(tid)
+            and self._items.pending(tid)
+        )
+
+    def park(self, event: Event, t: float) -> None:
+        self._queues.setdefault(event.track_id, []).append((event, t))
+
+    def release(self, t: float) -> list[tuple[Event, bool | None]]:
+        """Events ready to process, each with a holding override (None: ask the tracker).
+
+        A track's queue is released once its read resolved, or when its oldest event
+        has waited ``max_wait_s``; then a concealment counts as holding (uncertainty).
+        """
+        out: list[tuple[Event, bool | None]] = []
+        for tid, queue in list(self._queues.items()):
+            timed_out = t - queue[0][1] >= self._max_wait_s - 1e-9
+            if not timed_out and self._items.pending(tid):
+                continue
+            del self._queues[tid]
+            for event, _ in queue:
+                forced = timed_out and event.type == EventType.CONCEALMENT
+                out.append((event, True if forced else None))
+        return out
+
+    def drop(self, track_ids: Iterable[int]) -> None:
+        for tid in track_ids:
+            self._queues.pop(tid, None)
 
 
 class Pipeline:
@@ -85,6 +133,28 @@ class Pipeline:
         )
         tracker = PersonTracker(max_gap_s=config.rules.tracker_max_gap_s)
         items = ItemTracker(zone_map, config.rules) if config.rules.item_detection else None
+        parked = (
+            _ParkedEvents(items, config.rules.item_settle_s + 1.0) if items is not None else None
+        )
+        require_item = config.rules.require_item_for_concealment
+
+        def apply(event: Event, holding: bool | None = None) -> Alert | None:
+            """Run one event through the rules (``holding`` None: ask the item tracker)."""
+            if items is not None:
+                if event.type == EventType.CHECKOUT_VISIT:
+                    items.clear(event.track_id)
+                if holding is None:
+                    holding = items.holding(event.track_id)
+            else:
+                holding = True
+            if event.type == EventType.CONCEALMENT and require_item and not holding:
+                log.info(
+                    "concealment suppressed (no held item) track=%d t=%.1f",
+                    event.track_id,
+                    event.t,
+                )
+            return rules.process(event, holding=holding)
+
         pre_s, post_s = storage.clip_pre_s, storage.clip_post_s
 
         source: FrameSource | None = None
@@ -108,23 +178,24 @@ class Pipeline:
                 tracked = [p for p in poses if trackable(p, config.rules.kp_min_score)]
                 people = tracker.update(tracked, frame.t)
                 alerts: list[Alert] = []
-                events: list[Event] = []
-                if items is not None:
+                ready: list[tuple[Event, bool | None]] = []
+                if items is not None and parked is not None:
                     # Raw frame: the item check must not see blur or overlays.
-                    events += items.update(frame.image, people, frame.t)
-                events += extractor.update(people, frame.t)
-                for event in events:
-                    holding = True
-                    if items is not None:
-                        if event.type == EventType.CHECKOUT_VISIT:
-                            items.clear(event.track_id)
-                        holding = items.holding(event.track_id)
-                    alert = rules.process(event, holding=holding)
+                    ready += [(e, None) for e in items.update(frame.image, people, frame.t)]
+                    ready += parked.release(frame.t)  # replays before this frame's events
+                for event in extractor.update(people, frame.t):
+                    if parked is not None and parked.should_park(event, require_item):
+                        parked.park(event, frame.t)
+                    else:
+                        ready.append((event, None))
+                for event, holding in ready:
+                    alert = apply(event, holding)
                     if alert is not None:
                         alerts.append(alert)
                 dropped = rules.expire(frame.t, {p.track_id for p in people})
-                if items is not None:
+                if items is not None and parked is not None:
                     items.drop(dropped)
+                    parked.drop(dropped)
                 for tid in dropped:
                     last_alert_t.pop(tid, None)
                     for key in [k for k in incidents if k[0] == tid]:

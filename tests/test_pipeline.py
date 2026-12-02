@@ -778,3 +778,101 @@ def test_debug_overlay_draws_spot_boxes(tmp_path: Path, debug: bool) -> None:
     snap = notifier.snapshots[0]
     orange = np.all(snap[200:300, 350:450] == (0, 165, 255), axis=2)
     assert orange.any() == debug
+
+
+# -- a concealment waits for the pending shelf read (park and replay) -----------
+
+
+class CoveredSpotEstimator(ItemEstimator):
+    """Take at 0.5, pocket 0.8-1.8 while the body box keeps covering the spot.
+
+    The box covers the spot until ``covered_until`` (then moves clear), so the shelf read
+    is still pending when the concealment fires (~1.3 s).
+    """
+
+    def __init__(self, covered_until: float, walk_t: float = 4.0) -> None:
+        super().__init__([0.5], 0.8, walk_t)
+        self.covered_until = covered_until
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        t = self.n / FPS
+        self.n += 1
+        if 0.5 - 1e-9 <= t <= 0.7 + 1e-9:
+            return [make_pose(kp={L_WRIST: SPOT}, bbox=REACH_BOX)]
+        if t >= self.walk_t:
+            dx = min(500.0, (t - self.walk_t) * 250.0)
+            return [make_pose(bbox=AWAY_BOX, offset=(dx, 0.0))]
+        box = REACH_BOX if t < self.covered_until - 1e-9 else AWAY_BOX
+        if 0.8 - 1e-9 <= t <= 1.8 + 1e-9:
+            return [make_pose(kp={L_WRIST: TORSO_WRIST}, bbox=box)]
+        return [make_pose(bbox=box)]
+
+
+def test_conceal_while_spot_covered_until_walk_out_alerts(tmp_path: Path) -> None:
+    # The read never gets a clean view before the deadline: ambiguous -> holding.
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[(0.8, 99.0)],
+        estimator=CoveredSpotEstimator(covered_until=4.0),
+    )
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    assert seen[0][0].t == pytest.approx(1.3, abs=0.05)  # the original concealment time
+    assert EventType.TAKE in seen[0][0].reasons
+
+
+def test_conceal_then_late_clean_take_read_alerts(tmp_path: Path) -> None:
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[(0.8, 99.0)],
+        estimator=CoveredSpotEstimator(covered_until=2.0),
+    )
+    assert [(a.level, up) for a, _, up in seen] == [
+        (AlertLevel.MEDIUM, False),
+        (AlertLevel.HIGH, True),
+    ]
+    assert seen[0][0].t == pytest.approx(1.3, abs=0.05)
+
+
+def test_conceal_then_late_clean_read_no_change_no_alert(tmp_path: Path) -> None:
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[],
+        estimator=CoveredSpotEstimator(covered_until=2.0),
+    )
+    assert seen == []
+
+
+class LingeringWristEstimator(ItemEstimator):
+    """Empty-handed conceal while the other wrist rests in the shelf for the whole run."""
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        poses = super().estimate(image)
+        t = (self.n - 1) / FPS
+        if t < self.walk_t:
+            for pose in poses:
+                pose.keypoints[10] = (300.0, 150.0)  # inside the shelf, clear of the boxes
+        return poses
+
+
+def test_parked_concealment_released_after_max_wait(tmp_path: Path) -> None:
+    # The read stays pending (a wrist is still in the shelf): after item_settle_s + 1 s
+    # the concealment is processed as holding (uncertainty means holding).
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[],
+        estimator=LingeringWristEstimator([0.5], 0.8, 6.0),
+        seconds=11.0,
+    )
+    assert [a.level for a, _, _ in seen][:1] == [AlertLevel.MEDIUM]
+    assert seen[0][0].t == pytest.approx(1.3, abs=0.05)
