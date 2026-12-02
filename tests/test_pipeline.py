@@ -697,9 +697,27 @@ def test_item_debug_overlay_does_not_change_alerts(tmp_path: Path) -> None:
     assert [a.level for a, _, _ in seen] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
 
 
-def test_take_detected_on_raw_frame_with_face_blur_on(tmp_path: Path) -> None:
+class FaceAtSpotEstimator(ItemEstimator):
+    """Same script, but the face keypoints sit on the shelf spot (so the blur covers it)."""
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        poses = super().estimate(image)
+        face = np.array([(400, 250), (392, 242), (408, 242), (384, 250), (416, 250)], float)
+        for pose in poses:
+            pose.keypoints[:5] = face
+        return poses
+
+
+@pytest.mark.parametrize("blur", [True, False])
+def test_take_detected_on_raw_frame_with_face_blur_on(tmp_path: Path, blur: bool) -> None:
+    """The face blur covers the spot box; only the raw frame still shows the taken item."""
     _, seen = _item_run(
-        tmp_path, reaches=[0.5], conceal_t=0.8, taken=[(0.8, 99.0)], blur=True
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[(0.8, 99.0)],
+        blur=blur,
+        estimator=FaceAtSpotEstimator([0.5], 0.8, 4.0),
     )
     assert [a.level for a, _, _ in seen] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
     assert EventType.TAKE in seen[0][0].reasons
