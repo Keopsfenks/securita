@@ -71,8 +71,13 @@ class Scene:
     def t(self) -> float:
         return self.i * DT
 
-    def step(self, image: np.ndarray, people: list[TrackedPerson]) -> list[Event]:
-        evs = self.tracker.update(image, people, self.i * DT)
+    def step(
+        self,
+        image: np.ndarray,
+        people: list[TrackedPerson],
+        occluders: list[np.ndarray] | None = None,
+    ) -> list[Event]:
+        evs = self.tracker.update(image, people, self.i * DT, occluders)
         self.i += 1
         self.events += evs
         return evs
@@ -456,3 +461,75 @@ def test_details_carry_measured_diff_and_reads_are_logged(caplog: pytest.LogCapt
     assert len(reads) == 2
     assert "track=1" in reads[0] and "changed=True" in reads[0] and "diff=" in reads[0]
     assert "changed=False" in reads[1]
+
+
+TINY = {5: (600.0, 300.0), 6: (610.0, 300.0), 11: (600.0, 305.0), 12: (610.0, 305.0)}
+
+
+def test_spot_clipped_to_shelf_zone() -> None:
+    sc = Scene()
+    reach(sc, at=(200.0, 250.0))  # on the zone's left edge (x = 200)
+    (spot,) = sc.tracker.spots(1)
+    x0, y0, x1, y1 = spot.box
+    assert x0 >= 200 and y0 >= 100 and x1 <= 600 and y1 <= 400
+    assert (x0, x1) == (200, 225)  # the outside half is cut, the inside half kept
+    assert y1 - y0 == 49
+
+
+def test_spot_on_zone_edge_keeps_min_side_inside_zone() -> None:
+    sc = Scene()
+    reach(sc, at=(200.0, 250.0), kp=TINY)  # side 16: only 8 px would overlap the zone
+    (spot,) = sc.tracker.spots(1)
+    assert spot.box == (200, 242, 216, 258)
+
+
+def test_spot_in_zone_narrower_than_min_side_is_not_empty() -> None:
+    strip = [(300.0, 100.0), (310.0, 100.0), (310.0, 400.0), (300.0, 400.0)]
+    sc = Scene([ZoneConfig(name="strip", kind="shelf", polygon=strip)])
+    reach(sc, at=(305.0, 250.0), kp=TINY, reach_box=(290.0, 200.0, 640.0, 480.0))
+    (spot,) = sc.tracker.spots(1)
+    assert spot.box == (300, 242, 310, 258)
+
+
+def test_untracked_occluder_defers_read() -> None:
+    sc = Scene()
+    sc.steps(3, SHELF_IMG, [person()])
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    cover = [np.array(REACH_BOX, dtype=np.float64)]  # a pose the tracker did not confirm
+    for _ in range(10):
+        assert sc.step(TAKEN_IMG, [person()], occluders=cover) == []
+    assert sc.tracker.pending(1)
+    evs = sc.step(TAKEN_IMG, [person()], occluders=[])
+    assert kinds(evs) == [(EventType.TAKE, "shelf_change")]
+    assert not sc.tracker.pending(1)
+
+
+def test_untracked_occluder_blocks_baseline() -> None:
+    sc = Scene()
+    cover = [np.array(REACH_BOX, dtype=np.float64)]
+    for _ in range(3):
+        sc.step(SHELF_IMG, [person()], occluders=cover)
+    sc.steps(3, SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    evs = sc.steps(3, SHELF_IMG, [person()])
+    assert kinds(evs) == [(EventType.TAKE, "reach_only")]  # no clear baseline
+
+
+def test_pending_while_wrist_inside_or_check_open() -> None:
+    sc = Scene()
+    sc.steps(3, SHELF_IMG, [person()])
+    assert not sc.tracker.pending(1)
+    sc.step(SHELF_IMG, [person(wrist=SPOT, box=REACH_BOX)])
+    assert sc.tracker.pending(1)  # wrist inside the spot
+    sc.step(SHELF_IMG, [person(box=REACH_BOX)])
+    assert sc.tracker.pending(1)  # check scheduled, spot covered
+    sc.step(SHELF_IMG, [person()])
+    assert not sc.tracker.pending(1)  # read resolved (no change)
+
+
+def test_no_shelf_zones_does_nothing() -> None:
+    exit_zone = ZoneConfig(name="door", kind="exit", polygon=SHELF)
+    sc = Scene([exit_zone])
+    assert reach(sc, after=TAKEN_IMG) == []
+    assert sc.tracker.holders() == frozenset()
+    assert sc.tracker.spots(1) == []
+    assert not sc.tracker.pending(1)

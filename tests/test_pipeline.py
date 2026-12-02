@@ -799,7 +799,8 @@ def test_debug_overlay_draws_spot_boxes(tmp_path: Path, debug: bool) -> None:
 class CoveredSpotEstimator(ItemEstimator):
     """Take at 0.5, pocket 0.8-1.8 while the body box keeps covering the spot.
 
-    The box covers the spot until ``covered_until`` (then moves clear), so the shelf read
+    The shelf is clear before the reach; from the reach on the box covers the spot until
+    ``covered_until`` (then moves clear), so the shelf read
     is still pending when the concealment fires (~1.3 s).
     """
 
@@ -815,7 +816,7 @@ class CoveredSpotEstimator(ItemEstimator):
         if t >= self.walk_t:
             dx = min(500.0, (t - self.walk_t) * 250.0)
             return [make_pose(bbox=AWAY_BOX, offset=(dx, 0.0))]
-        box = REACH_BOX if t < self.covered_until - 1e-9 else AWAY_BOX
+        box = REACH_BOX if 0.5 <= t < self.covered_until - 1e-9 else AWAY_BOX
         if 0.8 - 1e-9 <= t <= 1.8 + 1e-9:
             return [make_pose(kp={L_WRIST: TORSO_WRIST}, bbox=box)]
         return [make_pose(bbox=box)]

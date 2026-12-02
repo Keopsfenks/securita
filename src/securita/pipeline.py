@@ -180,8 +180,10 @@ class Pipeline:
                 alerts: list[Alert] = []
                 ready: list[tuple[Event, bool | None]] = []
                 if items is not None and parked is not None:
-                    # Raw frame: the item check must not see blur or overlays.
-                    ready += [(e, None) for e in items.update(frame.image, people, frame.t)]
+                    # Raw frame: the item check must not see blur or overlays. Every
+                    # detected pose (tracked or not) can hide a shelf spot.
+                    boxes = [p.bbox for p in poses]
+                    ready += [(e, None) for e in items.update(frame.image, people, frame.t, boxes)]
                     ready += parked.release(frame.t)  # replays before this frame's events
                 for event in extractor.update(people, frame.t):
                     if parked is not None and parked.should_park(event, require_item):

@@ -15,7 +15,7 @@ the source timestamp ``t`` (seconds) into :meth:`ItemTracker.update`.
 
 import logging
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import count
 
@@ -29,6 +29,7 @@ from securita.zones import (
     L_SHOULDER,
     R_HIP,
     R_SHOULDER,
+    Zone,
     ZoneMap,
     wrist_points,
 )
@@ -80,8 +81,41 @@ class _Track:
 @dataclass(frozen=True, eq=False)
 class _Buffered:
     t: float
-    gray: np.ndarray
+    gray: np.ndarray  # gray crop of the shelf area; its top-left pixel is ``origin``
+    origin: tuple[int, int]
     boxes: list[FBox]
+
+    def patch(self, box: Box) -> np.ndarray | None:
+        """The ``box`` (frame pixels) region of this crop, or None if not fully inside."""
+        ox, oy = self.origin
+        x0, y0, x1, y1 = box[0] - ox, box[1] - oy, box[2] - ox, box[3] - oy
+        h, w = self.gray.shape[:2]
+        if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
+            return None
+        return self.gray[y0:y1, x0:x1]
+
+
+def _rect(polygon: np.ndarray, w: int, h: int) -> Box:
+    """Integer bounding rectangle of ``polygon`` clipped to a ``w`` x ``h`` frame."""
+    x0 = int(np.floor(polygon[:, 0].min()))
+    y0 = int(np.floor(polygon[:, 1].min()))
+    x1 = int(np.ceil(polygon[:, 0].max()))
+    y1 = int(np.ceil(polygon[:, 1].max()))
+    return (max(0, x0), max(0, y0), min(w, x1), min(h, y1))
+
+
+def _clip_axis(lo: int, hi: int, zlo: int, zhi: int) -> tuple[int, int]:
+    """Clip ``[lo, hi)`` to ``[zlo, zhi)``, growing it back to 16 px inside the zone.
+
+    When the zone is narrower than 16 px the result is what the zone allows; it is
+    never empty (at least 1 px).
+    """
+    a, b = max(lo, zlo), min(hi, zhi)
+    need = max(1, min(_MIN_SIDE, zhi - zlo))
+    if b - a < need:
+        a = max(zlo, min(a, zhi - need))
+        b = a + need
+    return a, b
 
 
 def _overlaps(a: Box, b: FBox) -> bool:
@@ -118,6 +152,9 @@ def _patch_diff(a: np.ndarray, b: np.ndarray) -> float:
 class ItemTracker:
     def __init__(self, zone_map: ZoneMap, rules: RuleConfig) -> None:
         self._shelves = [z for z in zone_map.zones if z.kind == "shelf"]
+        self._shelf_pts = (
+            np.concatenate([z.polygon for z in self._shelves]) if self._shelves else None
+        )
         self._rules = rules
         self._window = max(_BUFFER_MIN_S, rules.item_settle_s)
         self._buffer: deque[_Buffered] = deque()
@@ -187,38 +224,63 @@ class ItemTracker:
             for sid in track.spots:
                 self._checks.pop(sid, None)
 
-    def update(self, image: np.ndarray, people: list[TrackedPerson], t: float) -> list[Event]:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        boxes: list[FBox] = [
-            (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-            for b in (p.pose.bbox for p in people)
-        ]
+    def update(
+        self,
+        image: np.ndarray,
+        people: list[TrackedPerson],
+        t: float,
+        occluders: Sequence[np.ndarray] | None = None,
+    ) -> list[Event]:
+        """Process one raw frame; return TAKE / PUT_BACK events.
+
+        ``occluders`` are the boxes (xyxy) that can hide a spot, e.g. every detected
+        pose, tracked or not; by default the boxes of ``people``.
+        """
+        if self._shelf_pts is None:
+            return []  # no shelf zones: nothing to read
+        h, w = image.shape[:2]
+        ox0, oy0, ox1, oy1 = _rect(self._shelf_pts, w, h)
+        if ox1 <= ox0 or oy1 <= oy0:
+            return []  # the shelf zones lie outside the frame
+        if occluders is None:
+            occluders = [p.pose.bbox for p in people]
+        # Only the shelf area is converted and buffered (per-frame cost and memory).
+        frame = _Buffered(
+            t=t,
+            gray=cv2.cvtColor(image[oy0:oy1, ox0:ox1], cv2.COLOR_BGR2GRAY),
+            origin=(ox0, oy0),
+            boxes=[(float(b[0]), float(b[1]), float(b[2]), float(b[3])) for b in occluders],
+        )
         events: list[Event] = []
         for person in people:
             self._last_seen[person.track_id] = t
-            self._update_wrists(person, gray, t)
-        self._run_checks(gray, boxes, t, events)
+            self._update_wrists(person, w, h, t)
+        self._run_checks(frame, t, events)
         self._expire(t)
-        self._buffer.append(_Buffered(t=t, gray=gray, boxes=boxes))
+        self._buffer.append(frame)
         while self._buffer and t - self._buffer[0].t > self._window:
             self._buffer.popleft()
         return events
 
     # --------------------------------------------------------------- internals
-    def _in_shelf(self, pt: tuple[float, float] | None) -> bool:
-        return pt is not None and any(z.contains(pt) for z in self._shelves)
+    def _shelf_at(self, pt: tuple[float, float] | None) -> Zone | None:
+        """The first shelf zone containing ``pt``."""
+        if pt is None:
+            return None
+        return next((z for z in self._shelves if z.contains(pt)), None)
 
-    def _update_wrists(self, person: TrackedPerson, gray: np.ndarray, t: float) -> None:
+    def _update_wrists(self, person: TrackedPerson, w: int, h: int, t: float) -> None:
         tid = person.track_id
         track = self._tracks.get(tid)
         for kp, pt in wrist_points(person.pose, self._rules.kp_min_score):
-            inside = self._in_shelf(pt)
+            zone = self._shelf_at(pt)
+            inside = zone is not None
             was_in = track is not None and kp in track.wrist_spot
-            if inside and not was_in:
+            if zone is not None and not was_in:
                 assert pt is not None
                 if track is None:
                     track = self._tracks[tid] = _Track()
-                spot = self._spot_for(track, person.pose, pt, gray, t)
+                spot = self._spot_for(track, person.pose, pt, zone, w, h, t)
                 track.wrist_spot[kp] = spot.id
                 self._checks.pop(spot.id, None)  # a new reach supersedes a pending read
             elif was_in and not inside:
@@ -233,10 +295,12 @@ class ItemTracker:
         track: _Track,
         pose: PersonPose,
         pt: tuple[float, float],
-        gray: np.ndarray,
+        zone: Zone,
+        w: int,
+        h: int,
         t: float,
     ) -> _Spot:
-        h, w = gray.shape[:2]
+        """The spot around ``pt``: an existing one nearby, or a new one clipped to ``zone``."""
         cx = min(max(pt[0], 0.0), w - 1.0)
         cy = min(max(pt[1], 0.0), h - 1.0)
         for spot in track.spots.values():
@@ -248,7 +312,10 @@ class ItemTracker:
         side = max(_MIN_SIDE, round(self._rules.item_patch_scale * torso))
         x0 = round(cx) - side // 2
         y0 = round(cy) - side // 2
-        box: Box = (max(0, x0), max(0, y0), min(w, x0 + side), min(h, y0 + side))
+        zx0, zy0, zx1, zy1 = _rect(zone.polygon, w, h)
+        bx0, bx1 = _clip_axis(max(0, x0), min(w, x0 + side), zx0, zx1)
+        by0, by1 = _clip_axis(max(0, y0), min(h, y0 + side), zy0, zy1)
+        box: Box = (bx0, by0, bx1, by1)
         spot = _Spot(
             id=next(self._ids),
             center=(cx, cy),
@@ -260,26 +327,24 @@ class ItemTracker:
         return spot
 
     def _baseline(self, box: Box, t: float) -> np.ndarray | None:
-        x0, y0, x1, y1 = box
         for frame in reversed(self._buffer):
             if frame.t < t and not any(_overlaps(box, b) for b in frame.boxes):
-                return frame.gray[y0:y1, x0:x1].copy()
+                patch = frame.patch(box)
+                return patch.copy() if patch is not None else None
         return None
 
-    def _run_checks(
-        self, gray: np.ndarray, boxes: list[FBox], t: float, events: list[Event]
-    ) -> None:
+    def _run_checks(self, frame: _Buffered, t: float, events: list[Event]) -> None:
         for sid, check in list(self._checks.items()):
             track = self._tracks.get(check.track_id)
             spot = track.spots.get(sid) if track is not None else None
             if track is None or spot is None or sid in track.wrist_spot.values():
                 del self._checks[sid]
                 continue
-            if spot.baseline is None:
+            patch = frame.patch(spot.box)
+            if spot.baseline is None or patch is None or patch.shape != spot.baseline.shape:
                 self._resolve(check.track_id, track, spot, None, t, events)
-            elif not any(_overlaps(spot.box, b) for b in boxes):
-                x0, y0, x1, y1 = spot.box
-                diff = _patch_diff(spot.baseline, gray[y0:y1, x0:x1])
+            elif not any(_overlaps(spot.box, b) for b in frame.boxes):
+                diff = _patch_diff(spot.baseline, patch)
                 self._resolve(check.track_id, track, spot, diff, t, events)
             elif t >= check.deadline:
                 self._resolve(check.track_id, track, spot, None, t, events)
