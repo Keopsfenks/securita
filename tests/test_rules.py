@@ -204,3 +204,46 @@ def test_expire_returns_dropped_ids() -> None:
     assert e.expire(3.0, [1]) == set()
     assert e.expire(6.0, [1]) == {2}
     assert e.expire(7.0, [1]) == set()
+
+
+def test_concealment_without_item_no_alert() -> None:
+    engine = make()
+    assert engine.process(ev(1, C), holding=False) is None
+    # no state changed: a later held concealment is episode 1, no cooldown
+    a = engine.process(ev(2, C), holding=True)
+    assert a is not None and a.episode == 1 and a.reasons == (C,)
+
+
+def test_take_then_concealment_reasons() -> None:
+    engine = make()
+    assert engine.process(ev(1, EventType.TAKE), holding=True) is None
+    a = engine.process(ev(2, C), holding=True)
+    assert a is not None
+    assert (a.reasons, a.level, a.score) == ((EventType.TAKE, C), AlertLevel.MEDIUM, 0.5)
+
+
+def test_take_kept_across_episode_reset_while_holding() -> None:
+    engine = make()
+    engine.process(ev(1, EventType.TAKE), holding=True)
+    engine.process(ev(2, C))
+    engine.process(ev(3, X))
+    a = engine.process(ev(100, C), holding=True)
+    assert a is not None and a.reasons == (EventType.TAKE, C)
+    engine.process(ev(101, X))
+    b = engine.process(ev(300, C), holding=False)
+    assert b is None
+
+
+def test_put_back_cancels_exit_high() -> None:
+    engine = make()
+    assert engine.process(ev(1, EventType.TAKE)) is None
+    assert engine.process(ev(2, C)) is not None
+    assert engine.process(ev(3, EventType.PUT_BACK), holding=False) is None
+    assert engine.process(ev(4, X)) is None
+
+
+def test_require_item_off_ignores_holding() -> None:
+    rules = RuleConfig(require_item_for_concealment=False)
+    engine = RuleEngine("cam", rules, True)
+    a = engine.process(ev(1, C), holding=False)
+    assert a is not None and a.level == AlertLevel.MEDIUM

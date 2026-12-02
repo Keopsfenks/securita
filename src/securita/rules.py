@@ -32,6 +32,7 @@ class _TrackState:
     last_alert_t: float | None = None
     episode: int = 0  # 0 until the first CONCEALMENT
     episode_alerted: bool = False
+    took_item: bool = False
     reasons: list[EventType] = field(default_factory=list)
 
     def add_reason(self, reason: EventType) -> None:
@@ -79,9 +80,15 @@ class RuleEngine:
             is_upgrade=is_upgrade,
         )
 
-    def process(self, event: Event) -> Alert | None:
+    def process(self, event: Event, holding: bool = True) -> Alert | None:
         if event.type == EventType.SHELF_REACH:
             return None
+        if (
+            event.type == EventType.CONCEALMENT
+            and self.rules.require_item_for_concealment
+            and not holding
+        ):
+            return None  # nothing held: no state change at all
         state = self._tracks.get(event.track_id)
         if state is None:
             state = _TrackState(last_seen=event.t)
@@ -91,6 +98,18 @@ class RuleEngine:
         if event.type == EventType.LOITERING:
             state.loitering = True
             state.add_reason(EventType.LOITERING)
+            return None
+
+        if event.type == EventType.TAKE:
+            state.took_item = True
+            state.add_reason(EventType.TAKE)
+            return None
+
+        if event.type == EventType.PUT_BACK:
+            if state.concealed and not state.exit_flag:
+                state.checkout_since_concealment = True
+            if not holding:
+                state.took_item = False
             return None
 
         if event.type == EventType.CHECKOUT_VISIT:
@@ -104,6 +123,8 @@ class RuleEngine:
                     return None  # too soon after the last alert to open a new episode
                 state.exit_flag = False
                 state.reasons = [EventType.LOITERING] if state.loitering else []
+                if state.took_item and holding:
+                    state.reasons.append(EventType.TAKE)
                 state.concealed = False
             if not state.concealed:
                 state.episode += 1
