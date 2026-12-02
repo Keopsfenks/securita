@@ -141,8 +141,9 @@ class Pipeline:
                 holders = items.holders() if items is not None else frozenset()
                 annotated = draw_skeleton(annotated, people, frozenset(highlight), holders)
                 if items is not None and config.rules.item_debug_overlay:
-                    for person in people:
-                        annotated = draw_item_spots(annotated, items.spots(person.track_id))
+                    annotated = draw_item_spots(
+                        annotated, [sp for p in people for sp in items.spots(p.track_id)]
+                    )
 
                 if recorder is not None:
                     try:

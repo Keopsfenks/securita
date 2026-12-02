@@ -416,3 +416,23 @@ def test_box_within_pad_counts_as_occluding() -> None:
     assert sc.steps(10, TAKEN_IMG, [person(box=near)]) == []
     evs = sc.step(TAKEN_IMG, [person()])
     assert kinds(evs) == [(EventType.TAKE, "shelf_change")]
+
+
+def test_unseen_track_expires_after_ttl() -> None:
+    sc = Scene()
+    ttl = RuleConfig().track_ttl_s
+    reach(sc)  # unchanged shelf: no event, but a track + spot exist
+    assert len(sc.tracker.spots(1)) == 1
+    sc.steps(int(ttl / DT) + 5, SHELF_IMG, [])  # person gone for longer than the ttl
+    assert sc.tracker.holders() == frozenset()
+    assert sc.tracker.spots(1) == []
+
+
+def test_holder_absent_less_than_ttl_keeps_holding() -> None:
+    sc = Scene()
+    reach(sc, after=TAKEN_IMG)
+    assert sc.tracker.holding(1)
+    sc.steps(int(RuleConfig().track_ttl_s / DT) - 10, TAKEN_IMG, [])
+    assert sc.tracker.holding(1)
+    sc.step(TAKEN_IMG, [person()])  # reappears
+    assert sc.tracker.holding(1)

@@ -119,6 +119,7 @@ class ItemTracker:
         self._tracks: dict[int, _Track] = {}
         self._checks: dict[int, _Check] = {}  # spot id -> pending check
         self._ids = count(1)
+        self._last_seen: dict[int, float] = {}
 
     # ----------------------------------------------------------------- queries
     def holding(self, track_id: int) -> bool:
@@ -156,8 +157,14 @@ class ItemTracker:
         track.wrist_spot = {k: v for k, v in track.wrist_spot.items() if v in track.spots}
         track.fallback.clear()
 
+    def _expire(self, t: float) -> None:
+        """Forget tracks not seen for ``track_ttl_s``: the tracker owns its own lifetime."""
+        ttl = self._rules.track_ttl_s
+        self.drop([tid for tid, seen in self._last_seen.items() if t - seen > ttl])
+
     def drop(self, track_ids: Iterable[int]) -> None:
         for tid in track_ids:
+            self._last_seen.pop(tid, None)
             track = self._tracks.pop(tid, None)
             if track is None:
                 continue
@@ -172,8 +179,10 @@ class ItemTracker:
         ]
         events: list[Event] = []
         for person in people:
+            self._last_seen[person.track_id] = t
             self._update_wrists(person, gray, t)
         self._run_checks(gray, boxes, t, events)
+        self._expire(t)
         self._buffer.append(_Buffered(t=t, gray=gray, boxes=boxes))
         while self._buffer and t - self._buffer[0].t > self._window:
             self._buffer.popleft()

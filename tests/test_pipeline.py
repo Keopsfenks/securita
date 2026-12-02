@@ -632,12 +632,18 @@ def _item_run(
     taken: list[tuple[float, float]],
     rules: dict | None = None,
     seconds: float = 9.0,
+    blur: bool | None = None,
+    notifier: CaptureNotifier | None = None,
+    estimator: ItemEstimator | None = None,
+    zones: list[dict] | None = None,
 ) -> tuple[AppConfig, list[tuple[Alert, Path | None, bool]]]:
     video = tmp_path / "shelf.mp4"
     write_shelf_video(video, seconds, taken)
-    config = load_config(write_config(tmp_path, video, ITEM_ZONES, rules=rules or {}))
+    zones = ITEM_ZONES if zones is None else zones
+    config = load_config(write_config(tmp_path, video, zones, blur=blur, rules=rules or {}))
     seen: list[tuple[Alert, Path | None, bool]] = []
-    Pipeline(config, "demo", estimator=ItemEstimator(reaches, conceal_t, 4.0)).run(
+    estimator = estimator or ItemEstimator(reaches, conceal_t, 4.0)
+    Pipeline(config, "demo", estimator=estimator, notifier=notifier).run(
         on_alert=lambda a, p, up: seen.append((a, p, up))
     )
     return config, seen
@@ -689,3 +695,68 @@ def test_item_debug_overlay_does_not_change_alerts(tmp_path: Path) -> None:
         rules={"item_debug_overlay": True},
     )
     assert [a.level for a, _, _ in seen] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+
+
+def test_take_detected_on_raw_frame_with_face_blur_on(tmp_path: Path) -> None:
+    _, seen = _item_run(
+        tmp_path, reaches=[0.5], conceal_t=0.8, taken=[(0.8, 99.0)], blur=True
+    )
+    assert [a.level for a, _, _ in seen] == [AlertLevel.MEDIUM, AlertLevel.HIGH]
+    assert EventType.TAKE in seen[0][0].reasons
+
+
+TILL = _zone("till", "checkout", 790, 500, 960, 700)
+
+
+class TillEstimator:
+    """Take at 0.5, walk through the till (~1.5-2.2 s), stop at dx=350, conceal, walk out."""
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def estimate(self, image: np.ndarray) -> list[PersonPose]:
+        t = self.n / FPS
+        self.n += 1
+        if 0.5 - 1e-9 <= t <= 0.7 + 1e-9:
+            return [make_pose(kp={L_WRIST: SPOT}, bbox=REACH_BOX)]
+        if t < 0.9:
+            return [make_pose(bbox=AWAY_BOX)]
+        dx = min(350.0, (t - 0.9) * 250.0)
+        if t >= 3.4:
+            dx = min(500.0, 350.0 + (t - 3.4) * 250.0)
+        kp = {L_WRIST: TORSO_WRIST} if 2.3 - 1e-9 <= t <= 3.3 + 1e-9 else {}
+        return [make_pose(kp=kp, bbox=AWAY_BOX, offset=(dx, 0.0))]
+
+
+@pytest.mark.parametrize("till", [True, False])
+def test_checkout_visit_clears_holding(tmp_path: Path, till: bool) -> None:
+    zones = [ITEM_SHELF, EXIT, *([TILL] if till else [])]
+    _, seen = _item_run(
+        tmp_path,
+        reaches=[],
+        conceal_t=None,
+        taken=[(0.8, 99.0)],
+        rules={"checkout_dwell_s": 0.3},
+        estimator=TillEstimator(),  # type: ignore[arg-type]
+        zones=zones,
+    )
+    if till:
+        assert seen == []  # paid: the later torso touch holds nothing
+    else:
+        assert [a.level for a, _, _ in seen][:1] == [AlertLevel.MEDIUM]  # still holding
+
+
+@pytest.mark.parametrize("debug", [True, False])
+def test_debug_overlay_draws_spot_boxes(tmp_path: Path, debug: bool) -> None:
+    notifier = CaptureNotifier()
+    _item_run(
+        tmp_path,
+        reaches=[0.5],
+        conceal_t=0.8,
+        taken=[(0.8, 99.0)],
+        rules={"item_debug_overlay": debug},
+        notifier=notifier,
+    )
+    snap = notifier.snapshots[0]
+    orange = np.all(snap[200:300, 350:450] == (0, 165, 255), axis=2)
+    assert orange.any() == debug
