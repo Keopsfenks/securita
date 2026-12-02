@@ -7,8 +7,12 @@ from ``tests.synthetic.make_pose`` with the default skeleton (torso height 140 p
 right wrist (kp 10) and the bbox matter for the tracker.
 """
 
+import logging
+import re
+
 import cv2
 import numpy as np
+import pytest
 
 from securita.config import RuleConfig, ZoneConfig
 from securita.items import ItemTracker, Spot
@@ -97,7 +101,8 @@ def reach(
 
 
 def kinds(events: list[Event]) -> list[tuple[EventType, str]]:
-    return [(e.type, e.detail) for e in events]
+    """Event types and details with the measured ``diff=`` value stripped."""
+    return [(e.type, re.sub(r"\s*diff=\S+", "", e.detail)) for e in events]
 
 
 def test_take_then_put_back() -> None:
@@ -436,3 +441,18 @@ def test_holder_absent_less_than_ttl_keeps_holding() -> None:
     assert sc.tracker.holding(1)
     sc.step(TAKEN_IMG, [person()])  # reappears
     assert sc.tracker.holding(1)
+
+
+def test_details_carry_measured_diff_and_reads_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="securita.items")
+    sc = Scene()
+    (take,) = reach(sc, after=TAKEN_IMG)
+    assert re.fullmatch(r"shelf_change diff=\d+\.\d", take.detail)
+    assert float(take.detail.split("=")[1]) >= RuleConfig().item_change_threshold
+    (put_back,) = reach(sc, before=TAKEN_IMG, after=SHELF_IMG)
+    assert re.fullmatch(r"diff=\d+\.\d", put_back.detail)
+    assert float(put_back.detail.split("=")[1]) < RuleConfig().item_change_threshold
+    reads = [r.getMessage() for r in caplog.records if r.getMessage().startswith("item read")]
+    assert len(reads) == 2
+    assert "track=1" in reads[0] and "changed=True" in reads[0] and "diff=" in reads[0]
+    assert "changed=False" in reads[1]

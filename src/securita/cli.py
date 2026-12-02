@@ -1,5 +1,6 @@
 """Command line interface: ``securita run`` and ``securita purge``."""
 
+import logging
 import sys
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -92,8 +93,14 @@ def run(
     config: ConfigOpt,
     camera: Annotated[str, typer.Option("--camera", help="Camera id from the config.")],
     show: Annotated[bool, typer.Option("--show", help="Display frames; press q to quit.")] = False,
+    debug: Annotated[
+        bool, typer.Option("--debug", help="Log securita debug messages (e.g. item reads).")
+    ] = False,
 ) -> None:
     """Process one camera, printing a line per alert."""
+    if debug:
+        logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s")
+        logging.getLogger("securita").setLevel(logging.DEBUG)
     cfg = _load(config)
     if camera not in {c.id for c in cfg.cameras}:
         known = ", ".join(c.id for c in cfg.cameras) or "none"

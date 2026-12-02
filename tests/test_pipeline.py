@@ -5,6 +5,7 @@ use keypoint coordinates, so the frame size does not matter to the rules.
 """
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -300,6 +301,18 @@ def test_cli_unknown_camera_exits_2(config_path: Path) -> None:
     result = CliRunner().invoke(app, ["run", "--config", str(config_path), "--camera", "zzz"])
     assert result.exit_code == 2
     assert "zzz" in result.output
+
+
+def test_cli_run_debug_enables_securita_debug_logs(config_path: Path) -> None:
+    logger = logging.getLogger("securita")
+    before = logger.level
+    try:
+        args = ["run", "--config", str(config_path), "--camera", "zzz", "--debug"]
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 2
+        assert logger.getEffectiveLevel() == logging.DEBUG
+    finally:
+        logger.setLevel(before)
 
 
 def _old_alert(track_id: int) -> Alert:

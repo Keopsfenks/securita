@@ -7,10 +7,13 @@ nobody covers it (at most ``item_settle_s`` later) and compared to the baseline:
 a changed shelf means an item was taken, a restored shelf means it was put back.
 When the spot cannot be read cleanly, the person falls back to "holding".
 
-The tracker is pure: it performs no I/O and never reads the clock; the caller
-passes the source timestamp ``t`` (seconds) into :meth:`ItemTracker.update`.
+Every resolved read is logged at DEBUG (track, spot, diff, changed) for calibrating
+``item_change_threshold``; the measured diff is also in the TAKE / PUT_BACK detail.
+Otherwise the tracker has no side effects and never reads the clock; the caller passes
+the source timestamp ``t`` (seconds) into :meth:`ItemTracker.update`.
 """
 
+import logging
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -29,6 +32,8 @@ from securita.zones import (
     ZoneMap,
     wrist_points,
 )
+
+log = logging.getLogger(__name__)
 
 _MIN_SIDE = 16
 _BUFFER_MIN_S = 2.0
@@ -275,8 +280,7 @@ class ItemTracker:
             elif not any(_overlaps(spot.box, b) for b in boxes):
                 x0, y0, x1, y1 = spot.box
                 diff = _patch_diff(spot.baseline, gray[y0:y1, x0:x1])
-                changed = diff >= self._rules.item_change_threshold
-                self._resolve(check.track_id, track, spot, changed, t, events)
+                self._resolve(check.track_id, track, spot, diff, t, events)
             elif t >= check.deadline:
                 self._resolve(check.track_id, track, spot, None, t, events)
             else:
@@ -288,23 +292,26 @@ class ItemTracker:
         tid: int,
         track: _Track,
         spot: _Spot,
-        changed: bool | None,
+        diff: float | None,
         t: float,
         events: list[Event],
     ) -> None:
-        """Apply one read; ``changed is None`` means ambiguous (occluded / no baseline)."""
+        """Apply one read; ``diff is None`` means ambiguous (occluded / no baseline)."""
         was_holding = track.holding()
-        if changed is None:
+        if diff is None:
+            log.debug("item read track=%d spot=%d ambiguous", tid, spot.id)
             track.fallback.add(spot.id)
             if not was_holding:
                 events.append(Event(tid, EventType.TAKE, t, "reach_only"))
             return
+        changed = diff >= self._rules.item_change_threshold
+        log.debug("item read track=%d spot=%d diff=%.1f changed=%s", tid, spot.id, diff, changed)
         track.fallback.discard(spot.id)
         if changed:
             spot.missing = True
             if not was_holding:
-                events.append(Event(tid, EventType.TAKE, t, "shelf_change"))
+                events.append(Event(tid, EventType.TAKE, t, f"shelf_change diff={diff:.1f}"))
         else:
             spot.missing = False
             if was_holding and not track.holding():
-                events.append(Event(tid, EventType.PUT_BACK, t))
+                events.append(Event(tid, EventType.PUT_BACK, t, f"diff={diff:.1f}"))
